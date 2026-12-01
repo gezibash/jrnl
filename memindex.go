@@ -2,6 +2,7 @@ package main
 
 import (
 	"container/heap"
+	"database/sql"
 	"math"
 	"runtime"
 	"sort"
@@ -17,6 +18,7 @@ import (
 // this takes about 1 ms.
 type memIndex struct {
 	ids      []string
+	docByID  map[string]int32
 	ts       []string // when each entry happened, for --newest and --oldest
 	postings map[string][]posting
 	docLen   []int32
@@ -28,13 +30,14 @@ type memIndex struct {
 	// Vectors made by embedder, several per entry (its text, each caption):
 	// row i belongs to entry vecDoc[i] and is vecs[i*dim:(i+1)*dim] times
 	// scale[i]. int8 keeps a quarter of float32's memory; cosine moves < 0.01.
-	embedder string
-	dim      int
-	vecs     []int8
-	scale    []float32
-	vecDoc   []int32
-	vecHash  []string // the attachment a caption's vector describes; "" for the entry's text
-	has      []bool   // entry has a vector; one without waits for backfill
+	embedder    string
+	dim         int
+	vecs        []int8
+	scale       []float32
+	vecDoc      []int32
+	vecHash     []string // the attachment a caption's vector describes; "" for the entry's text
+	has         []bool   // entry has a vector; one without waits for backfill
+	loadedChunk map[int64]bool
 }
 
 const bm25k1, bm25b = 1.2, 0.75
@@ -52,7 +55,12 @@ type posting struct {
 // table holds (title, body, tags, attachment descriptions), and loads the
 // vectors embedder stored for them.
 func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
-	m := &memIndex{postings: map[string][]posting{}, embedder: embedder}
+	m := &memIndex{
+		docByID:     map[string]int32{},
+		postings:    map[string][]posting{},
+		embedder:    embedder,
+		loadedChunk: map[int64]bool{},
+	}
 	return m, m.addSince(s)
 }
 
@@ -88,6 +96,7 @@ func (m *memIndex) addSince(s *Store) error {
 	for i, d := range docs {
 		doc := int32(len(m.ids))
 		m.ids = append(m.ids, ids[i])
+		m.docByID[ids[i]] = doc
 		m.ts = append(m.ts, tss[i])
 		m.has = append(m.has, false)
 		for j, t := range d.terms {
@@ -104,32 +113,72 @@ func (m *memIndex) addSince(s *Store) error {
 	return m.loadVecs(s)
 }
 
-// loadVecs reads the stored vectors of the entries that have none yet.
+// loadVecs reads stored vectors not yet loaded into the index. On cold build
+// it loads all chunks in one scan; on incremental updates it diffs chunk IDs
+// first so a new entry or late caption vector only fetches the missing blobs.
 func (m *memIndex) loadVecs(s *Store) error {
-	want := map[string]int32{}
-	for doc, ok := range m.has {
-		if !ok {
-			want[m.ids[doc]] = int32(doc)
-		}
-	}
-	if len(want) == 0 {
+	if len(m.ids) == 0 {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT c.entry_id, c.hash, v.vec FROM vectors v JOIN chunks c ON c.id = v.chunk_id
+	if len(m.loadedChunk) == 0 {
+		rows, err := s.db.Query(`SELECT c.id, c.entry_id, c.hash, v.vec FROM vectors v JOIN chunks c ON c.id = v.chunk_id
+			WHERE v.embedder = ? AND c.modality IN ('text', 'caption') ORDER BY c.id`, m.embedder)
+		if err != nil {
+			return err
+		}
+		return m.scanVecs(rows)
+	}
+	rows, err := s.db.Query(`SELECT c.id FROM vectors v JOIN chunks c ON c.id = v.chunk_id
 		WHERE v.embedder = ? AND c.modality IN ('text', 'caption') ORDER BY c.id`, m.embedder)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	found := map[int32]bool{}
+	var need []int64
 	for rows.Next() {
-		var id, hash string
-		var blob []byte
-		if err := rows.Scan(&id, &hash, &blob); err != nil {
+		var cid int64
+		if err := rows.Scan(&cid); err != nil {
+			rows.Close()
 			return err
 		}
-		doc, ok := want[id]
-		if !ok {
+		if !m.loadedChunk[cid] {
+			need = append(need, cid)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for start := 0; start < len(need); start += 500 {
+		batch := need[start:min(start+500, len(need))]
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
+		args := make([]any, 0, len(batch)+1)
+		args = append(args, m.embedder)
+		for _, cid := range batch {
+			args = append(args, cid)
+		}
+		vrows, err := s.db.Query(`SELECT c.id, c.entry_id, c.hash, v.vec FROM vectors v JOIN chunks c ON c.id = v.chunk_id
+			WHERE v.embedder = ? AND c.id IN (`+marks+`) ORDER BY c.id`, args...)
+		if err != nil {
+			return err
+		}
+		if err := m.scanVecs(vrows); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *memIndex) scanVecs(rows *sql.Rows) error {
+	defer rows.Close()
+	for rows.Next() {
+		var cid int64
+		var id, hash string
+		var blob []byte
+		if err := rows.Scan(&cid, &id, &hash, &blob); err != nil {
+			return err
+		}
+		doc, ok := m.docByID[id]
+		if !ok || m.loadedChunk[cid] {
 			continue
 		}
 		v := decodeVec(blob)
@@ -142,10 +191,8 @@ func (m *memIndex) loadVecs(s *Store) error {
 		m.vecs, m.scale = appendInt8(m.vecs, m.scale, v)
 		m.vecDoc = append(m.vecDoc, doc)
 		m.vecHash = append(m.vecHash, hash)
-		found[doc] = true
-	}
-	for doc := range found {
 		m.has[doc] = true
+		m.loadedChunk[cid] = true
 	}
 	return rows.Err()
 }
@@ -302,7 +349,7 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 	if len(terms) > 0 && len(m.ids) > 0 {
 		n := float64(len(m.ids))
 		scores := make([]float32, len(m.ids))
-		matched := make([]uint8, len(m.ids))
+		matched := make([]uint16, len(m.ids))
 		for _, t := range terms {
 			ps := m.postings[t]
 			if len(ps) == 0 {
@@ -380,7 +427,7 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 // byDate is the keyword candidates in date order: the entries with every
 // query term if any has them all, else those with any, newest first or
 // oldest first.
-func (m *memIndex) byDate(matched []uint8, terms int, oldest bool) []int32 {
+func (m *memIndex) byDate(matched []uint16, terms int, oldest bool) []int32 {
 	var all, some []int32
 	for doc, n := range matched {
 		if int(n) == terms {

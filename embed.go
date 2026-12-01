@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -94,7 +93,7 @@ func format(model string, in Input) string {
 		}
 	}
 	if len(t) > maxDocChars {
-		t = t[:maxDocChars]
+		t = strings.ToValidUTF8(t[:maxDocChars], "")
 	}
 	return t
 }
@@ -475,7 +474,10 @@ func (e *AI) post(url string, sk secret, body []byte, out any) error {
 		if attempt > 0 {
 			time.Sleep(time.Duration(1<<(attempt-1)) * time.Second)
 		}
-		req, _ := http.NewRequest("POST", url, bytes.NewReader(body))
+		req, err := http.NewRequest("POST", url, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
 		req.Header.Set("Content-Type", "application/json")
 		if key != "" {
 			req.Header.Set("Authorization", "Bearer "+key)
@@ -552,7 +554,7 @@ func (e *AI) Caption(images []string, prompt string) (string, error) {
 		if err != nil {
 			return "", permanent{err}
 		}
-		mt := mediaTypes[strings.ToLower(filepath.Ext(path))]
+		mt := mimeType(strings.ToLower(filepath.Ext(path)))
 		content = append(content, map[string]any{"type": "image_url",
 			"image_url": map[string]string{"url": "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(b)}})
 	}
@@ -632,21 +634,43 @@ func (e *AI) Rerank(query string, items []string, k int) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	var order []int
-	seen := map[int]bool{}
-	for _, f := range strings.FieldsFunc(out, func(r rune) bool { return r < '0' || r > '9' }) {
-		n, err := strconv.Atoi(f)
-		if err == nil && n < len(items) && !seen[n] {
-			seen[n] = true
-			order = append(order, n)
-		}
-	}
+	order, ok := parseOrder(out, len(items))
 	// "[]" means none of the candidates answers the query. On the 20,000
 	// entry test it came back when the right entry was not among them.
-	if len(order) == 0 && strings.TrimSpace(out) != "[]" {
+	if !ok {
 		return nil, fmt.Errorf("reranker gave no usable order: %q", truncate(out, 120))
 	}
 	return order, nil
+}
+
+// parseOrder reads the first JSON int array in out, deduplicating and keeping
+// positions in [0, n). An explicit [] succeeds as an empty slice.
+func parseOrder(out string, n int) ([]int, bool) {
+	for i := 0; i < len(out); i++ {
+		if out[i] != '[' {
+			continue
+		}
+		end := strings.IndexByte(out[i:], ']')
+		if end < 0 {
+			break
+		}
+		var raw []int
+		if json.Unmarshal([]byte(out[i:i+end+1]), &raw) != nil {
+			continue
+		}
+		var order []int
+		seen := map[int]bool{}
+		for _, x := range raw {
+			if x >= 0 && x < n && !seen[x] {
+				seen[x] = true
+				order = append(order, x)
+			}
+		}
+		if len(order) > 0 || len(raw) == 0 {
+			return order, true
+		}
+	}
+	return nil, false
 }
 
 // rerankAPI calls a Cohere-style /rerank endpoint. Cohere, Jina and Vercel

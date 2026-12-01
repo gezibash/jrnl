@@ -192,11 +192,21 @@ func (n noJournal) Error() string {
 	return "no journal for " + n.project + " yet (`jrnl add` starts one)"
 }
 
+func checkProject(p string) error {
+	if p == "" || p != slug(p) {
+		return fmt.Errorf("--project must be lowercase letters, digits and hyphens, not %q", p)
+	}
+	return nil
+}
+
 // open opens the project's journal. create is for jrnl add alone.
 func open(project string, create bool) (*Store, gitInfo, error) {
 	g := detectGit()
 	if project == "" {
 		project = g.project
+	}
+	if err := checkProject(project); err != nil {
+		return nil, g, err
 	}
 	g.project = project
 	if _, err := os.Stat(filepath.Join(journalHome(), project, "journal.db")); err != nil && !create {
@@ -326,10 +336,7 @@ func cmdAdd(args []string) error {
 // without one; it never links anything itself, since a wrong supersedes
 // link hides a decision that still holds.
 func suggestSupersedes(e Entry) {
-	q := e.Title + "\n" + e.Body
-	if len(q) > 500 {
-		q = q[:500]
-	}
+	q := truncate(e.Title+"\n"+e.Body, 500)
 	v := url.Values{"project": {e.Project}, "q": {q}, "kind": {"decision"}, "limit": {"3"}, "exclude": {e.ID}}
 	r, err := socketClient(socketPath()).Get("http://jrnl/search?" + v.Encode())
 	if err != nil {
@@ -674,6 +681,9 @@ func cmdSearch(args []string) error {
 	if req.Project == "" {
 		req.Project = detectGit().project
 	}
+	if err := checkProject(req.Project); err != nil {
+		return err
+	}
 	if _, err := os.Stat(filepath.Join(journalHome(), req.Project, "journal.db")); err != nil {
 		return noJournal{req.Project}
 	}
@@ -950,6 +960,9 @@ func cmdWhere(args []string) error {
 	if p == "" {
 		p = detectGit().project
 	}
+	if err := checkProject(p); err != nil {
+		return err
+	}
 	fmt.Println(filepath.Join(journalHome(), p))
 	return nil
 }
@@ -1130,6 +1143,14 @@ func localTime(ts string) string {
 		return ts
 	}
 	return t.Local().Format("2006-01-02 15:04")
+}
+
+func localDate(ts string) string {
+	t := localTime(ts)
+	if len(t) >= 10 {
+		return t[:10]
+	}
+	return t
 }
 
 func isTerminal(f *os.File) bool {

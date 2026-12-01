@@ -129,6 +129,12 @@ func Open(project string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			db.Close()
+		}
+	}()
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, dir: dir}
 	// Reads skip the write lock once the schema is in place. While another
@@ -137,6 +143,7 @@ func Open(project string) (*Store, error) {
 	// waits, so any error falls through to it.
 	var v int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err == nil && v == schemaVersion {
+		ok = true
 		return s, nil
 	}
 	// Creation and upgrades run under the write lock, so two first runs don't
@@ -160,6 +167,7 @@ func Open(project string) (*Store, error) {
 		return nil, fmt.Errorf("%s was written by a newer jrnl (schema %d, this jrnl knows %d)", dir, v, schemaVersion)
 	}
 	if v == schemaVersion {
+		ok = true
 		return s, nil // another process upgraded it while this one waited
 	}
 	if v > 0 {
@@ -234,6 +242,7 @@ func Open(project string) (*Store, error) {
 			}
 		}
 	}
+	ok = true
 	return s, nil
 }
 
@@ -288,7 +297,10 @@ func (s *Store) Delete(id string) error {
 // pages until it is truncated.
 func (s *Store) Remove(ids []string) (summaries int, err error) {
 	for i := 0; i < len(ids); i++ {
-		citing := s.strings(`SELECT id FROM entries WHERE kind = 'summary' AND instr(body, ?) > 0`, ids[i][:shortIDLen])
+		citing, err := s.strings(`SELECT id FROM entries WHERE kind = 'summary' AND instr(body, ?) > 0`, shortID(ids[i]))
+		if err != nil {
+			return summaries, err
+		}
 		for _, c := range citing {
 			if !slices.Contains(ids, c) {
 				ids = append(ids, c)
@@ -370,6 +382,31 @@ var mediaTypes = map[string]string{
 	".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".flac": "audio/flac",
 }
 
+func mimeType(ext string) string {
+	mt := mediaTypes[ext]
+	if mt == "" {
+		mt = mime.TypeByExtension(ext)
+	}
+	if i := strings.IndexByte(mt, ';'); i >= 0 {
+		mt = mt[:i]
+	}
+	if mt == "" {
+		return "application/octet-stream"
+	}
+	return mt
+}
+
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func shortID(id string) string {
+	if len(id) > shortIDLen {
+		return id[:shortIDLen]
+	}
+	return id
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 
 // Link sets the link from src to dst, replacing its type if it has one.
@@ -449,17 +486,7 @@ func (s *Store) Ingest(src, caption string) (Asset, error) {
 		return Asset{}, err
 	}
 	ext := strings.ToLower(filepath.Ext(src))
-	mt := mediaTypes[ext]
-	if mt == "" {
-		mt = mime.TypeByExtension(ext)
-	}
-	if i := strings.IndexByte(mt, ';'); i >= 0 {
-		mt = mt[:i]
-	}
-	if mt == "" {
-		mt = "application/octet-stream"
-	}
-	a := Asset{Hash: hex.EncodeToString(h.Sum(nil)), Ext: ext, Mime: mt, Name: filepath.Base(src), Caption: caption, Bytes: n}
+	a := Asset{Hash: hex.EncodeToString(h.Sum(nil)), Ext: ext, Mime: mimeType(ext), Name: filepath.Base(src), Caption: caption, Bytes: n}
 	a.Path = s.assetPath(a.Hash, a.Ext)
 	if err := os.Rename(tmp.Name(), a.Path); err != nil {
 		return Asset{}, err
@@ -597,7 +624,10 @@ func (s *Store) SetDescription(hash, desc string) error {
 	if err != nil {
 		return err
 	}
-	ids := scanIDs(rows)
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return err
+	}
 	for _, id := range ids {
 		if err := ensureCaptionChunks(tx, id); err != nil {
 			return err
@@ -613,16 +643,13 @@ func (s *Store) SetDescribeError(hash, msg string) error {
 
 // Resolve accepts a full ID or a unique prefix.
 func (s *Store) Resolve(prefix string) (string, error) {
-	rows, err := s.db.Query(`SELECT id FROM entries WHERE id LIKE ? || '%' LIMIT 2`, strings.ToUpper(prefix))
+	rows, err := s.db.Query(`SELECT id FROM entries WHERE id LIKE ? || '%' ESCAPE '\' LIMIT 2`, escapeLike(strings.ToUpper(prefix)))
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
-	var ids []string
-	for rows.Next() {
-		var id string
-		rows.Scan(&id)
-		ids = append(ids, id)
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return "", err
 	}
 	switch len(ids) {
 	case 0:
@@ -641,12 +668,21 @@ func (s *Store) Get(id string) (Entry, error) {
 	if err != nil {
 		return e, err
 	}
-	e.Tags = s.strings(`SELECT tag FROM tags WHERE entry_id = ? ORDER BY tag`, id)
-	e.Links = s.strings(`SELECT dst FROM links WHERE src = ? AND type != 'supersedes' ORDER BY dst`, id)
-	e.LinkedFrom = s.strings(`SELECT src FROM links WHERE dst = ? AND type != 'supersedes' ORDER BY src`, id)
-	e.Supersedes = s.strings(`SELECT dst FROM links WHERE src = ? AND type = 'supersedes' ORDER BY dst`, id)
-	e.SupersededBy = s.strings(`SELECT src FROM links WHERE dst = ? AND type = 'supersedes' ORDER BY src`, id)
-	e.Files = s.strings(`SELECT path FROM files WHERE entry_id = ? ORDER BY path`, id)
+	for _, q := range []struct {
+		dst *[]string
+		sql string
+	}{
+		{&e.Tags, `SELECT tag FROM tags WHERE entry_id = ? ORDER BY tag`},
+		{&e.Links, `SELECT dst FROM links WHERE src = ? AND type != 'supersedes' ORDER BY dst`},
+		{&e.LinkedFrom, `SELECT src FROM links WHERE dst = ? AND type != 'supersedes' ORDER BY src`},
+		{&e.Supersedes, `SELECT dst FROM links WHERE src = ? AND type = 'supersedes' ORDER BY dst`},
+		{&e.SupersededBy, `SELECT src FROM links WHERE dst = ? AND type = 'supersedes' ORDER BY src`},
+		{&e.Files, `SELECT path FROM files WHERE entry_id = ? ORDER BY path`},
+	} {
+		if *q.dst, err = s.strings(q.sql, id); err != nil {
+			return e, err
+		}
+	}
 	rows, err := s.db.Query(`SELECT a.hash, a.ext, a.mime, a.bytes, ea.name, ea.caption, COALESCE(a.description, '')
 		FROM entry_assets ea JOIN assets a ON a.hash = ea.hash WHERE ea.entry_id = ?`, id)
 	if err != nil {
@@ -664,19 +700,12 @@ func (s *Store) Get(id string) (Entry, error) {
 	return e, rows.Err()
 }
 
-func (s *Store) strings(q string, args ...any) []string {
+func (s *Store) strings(q string, args ...any) ([]string, error) {
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var v string
-		rows.Scan(&v)
-		out = append(out, v)
-	}
-	return out
+	return scanIDs(rows)
 }
 
 type Filter struct {
@@ -709,7 +738,7 @@ func (f Filter) where() (string, []any, error) {
 	}
 	if f.File != "" {
 		// A bare file name matches it in any directory.
-		add("EXISTS (SELECT 1 FROM files fl WHERE fl.entry_id = e.id AND (fl.path = ? OR fl.path LIKE '%/' || ?))", f.File, f.File)
+		add("EXISTS (SELECT 1 FROM files fl WHERE fl.entry_id = e.id AND (fl.path = ? OR fl.path LIKE '%/' || ? ESCAPE '\\'))", f.File, escapeLike(f.File))
 	}
 	ref := now()
 	if f.Since != "" {
@@ -873,8 +902,15 @@ func (s *Store) Stats(f Filter) (total int, first, last string, by map[string][]
 		}
 		for rows.Next() {
 			var c Count
-			rows.Scan(&c.Key, &c.N)
+			if err := rows.Scan(&c.Key, &c.N); err != nil {
+				rows.Close()
+				return 0, "", "", nil, err
+			}
 			by[name] = append(by[name], c)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return 0, "", "", nil, err
 		}
 		rows.Close()
 	}
@@ -895,7 +931,10 @@ func (s *Store) List(f Filter, limit int, oldest bool) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	ids := scanIDs(rows)
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]Entry, 0, len(ids))
 	for _, id := range ids {
 		e, err := s.Get(id)
@@ -912,15 +951,17 @@ func (s *Store) List(f Filter, limit int, oldest bool) ([]Entry, error) {
 	return out, nil
 }
 
-func scanIDs(rows *sql.Rows) []string {
+func scanIDs(rows *sql.Rows) ([]string, error) {
 	defer rows.Close()
 	var ids []string
 	for rows.Next() {
 		var id string
-		rows.Scan(&id)
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
 		ids = append(ids, id)
 	}
-	return ids
+	return ids, rows.Err()
 }
 
 type pending struct {

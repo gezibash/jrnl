@@ -51,7 +51,7 @@ func process(s *Store, ai *AI, entryID string, quiet bool) (report, error) {
 		desc string
 		err  error
 	}
-	results := make(chan result)
+	results := make(chan result, len(toDescribe))
 	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 	for _, a := range toDescribe {

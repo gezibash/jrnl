@@ -121,8 +121,12 @@ func (s *Store) allowed(f Filter) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return nil, err
+	}
 	only := map[string]bool{}
-	for _, id := range scanIDs(rows) {
+	for _, id := range ids {
 		only[id] = true
 	}
 	return only, nil

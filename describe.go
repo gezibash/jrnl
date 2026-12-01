@@ -118,12 +118,14 @@ func transcribe(dir, wav string) (string, error) {
 		cmd = []string{"uvx"}
 	}
 	cmd = append(cmd, "parakeet-mlx", "--model", parakeetModel, "--output-format", "json", "--output-dir", dir, wav)
+	// ffmpeg already decoded the audio to WAV; a failure here is usually a
+	// missing uv tool, offline model download, or OOM, so keep it retryable.
 	if out, err := exec.Command(cmd[0], cmd[1:]...).CombinedOutput(); err != nil {
-		return "", permanent{fmt.Errorf("parakeet: %s", truncate(strings.TrimSpace(string(out)), 300))}
+		return "", fmt.Errorf("parakeet: %s", truncate(strings.TrimSpace(string(out)), 300))
 	}
 	data, err := os.ReadFile(strings.TrimSuffix(wav, filepath.Ext(wav)) + ".json")
 	if err != nil {
-		return "", permanent{fmt.Errorf("parakeet wrote no transcript: %w", err)}
+		return "", fmt.Errorf("parakeet wrote no transcript: %w", err)
 	}
 	var res struct {
 		Sentences []struct {

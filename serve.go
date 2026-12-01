@@ -129,7 +129,9 @@ func cmdServe(args []string) error {
 	srv := &http.Server{Handler: sv}
 	go func() {
 		<-sv.quit
-		srv.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
 	}()
 	if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -221,14 +223,21 @@ func newServer(ai *AI) *server {
 	sv.mux.HandleFunc("POST /embed", sv.handleEmbed)
 	sv.mux.HandleFunc("POST /query", sv.handleQuery)
 	go func() {
-		for range time.Tick(time.Minute) {
-			sv.mu.Lock()
-			idle := time.Since(sv.last) > serveIdle
-			sv.unload(time.Now().Add(-projectIdle))
-			sv.mu.Unlock()
-			if idle {
-				sv.stop()
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-sv.quit:
 				return
+			case <-t.C:
+				sv.mu.Lock()
+				idle := time.Since(sv.last) > serveIdle
+				sv.unload(time.Now().Add(-projectIdle))
+				sv.mu.Unlock()
+				if idle {
+					sv.stop()
+					return
+				}
 			}
 		}
 	}()
@@ -298,10 +307,11 @@ func (sv *server) search(project, q string, limit int, exclude ...string) ([]Hit
 	return p.s.hits(gateCut(cands, qvec != nil, gateFor(sv.ai.embedModel), limit), q)
 }
 
-// unload closes the journals last searched before cutoff. The caller holds sv.mu.
+// unload closes the journals last searched before cutoff, skipping any whose
+// backfill is still writing to the store. The caller holds sv.mu.
 func (sv *server) unload(cutoff time.Time) {
 	for name, p := range sv.projects {
-		if p.used.Before(cutoff) {
+		if !p.backfilling && p.used.Before(cutoff) {
 			p.s.Close()
 			delete(sv.projects, name)
 		}
@@ -325,6 +335,7 @@ func (sv *server) project(name string) (*served, error) {
 		// re-read the keyword index with pread (46 of 48 ms at 20k entries).
 		for _, pragma := range []string{`PRAGMA mmap_size = 1073741824`, `PRAGMA cache_size = -131072`} {
 			if _, err := s.db.Exec(pragma); err != nil {
+				s.Close()
 				return nil, err
 			}
 		}
@@ -594,7 +605,9 @@ func serverQuery(ai *AI, req query) (res queryResult, ok bool, err error) {
 	if r.StatusCode != http.StatusOK || json.NewDecoder(r.Body).Decode(&res) != nil {
 		// An older server (often the one before an upgrade, which hooks
 		// keep alive) is replaced for the next command.
-		startServer()
+		if r.StatusCode == http.StatusConflict {
+			startServer()
+		}
 		return res, false, nil
 	}
 	return res, true, nil

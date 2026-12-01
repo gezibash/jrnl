@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -109,6 +110,7 @@ func summarizeFilter(s *Store, ai *AI, g gitInfo, f Filter, refresh bool) (*Entr
 	if err != nil {
 		return nil, err
 	}
+	var stale []string
 	for _, o := range old {
 		if o.Title != key {
 			continue
@@ -116,16 +118,16 @@ func summarizeFilter(s *Store, ai *AI, g gitInfo, f Filter, refresh bool) (*Entr
 		if o.ID > newest && !refresh && strings.HasSuffix(o.Body, coverage(entries)) {
 			return &o, nil
 		}
-		if err := s.Delete(o.ID); err != nil {
-			return nil, err
-		}
+		stale = append(stale, o.ID)
 	}
 
+	lines := make([]string, len(entries))
 	size := 0
 	var days []string
 	for n, e := range entries {
-		size += len(entryLine(s, n, e)) + 1
-		if d := localTime(e.TS)[:10]; len(days) == 0 || days[len(days)-1] != d {
+		lines[n] = entryLine(s, n, e)
+		size += len(lines[n]) + 1
+		if d := localDate(e.TS); len(days) == 0 || days[len(days)-1] != d {
 			days = append(days, d)
 		}
 	}
@@ -133,7 +135,7 @@ func summarizeFilter(s *Store, ai *AI, g gitInfo, f Filter, refresh bool) (*Entr
 	if len(days) > 1 && size > summaryPartChars {
 		body, err = summarizeByDay(s, ai, g, f, refresh, entries, days)
 	} else {
-		body, err = summarizeEntries(s, ai, entries)
+		body, err = summarizeEntries(ai, entries, lines)
 		body += stillOpen(entries)
 	}
 	if err != nil {
@@ -146,6 +148,11 @@ func summarizeFilter(s *Store, ai *AI, g gitInfo, f Filter, refresh bool) (*Entr
 	}
 	if err := s.Insert(sum, []Chunk{{Modality: "text"}}); err != nil {
 		return nil, err
+	}
+	for _, id := range stale {
+		if err := s.Delete(id); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := process(s, ai, sum.ID, true); err != nil {
 		return nil, err
@@ -190,12 +197,12 @@ func summarizeByDay(s *Store, ai *AI, g gitInfo, f Filter, refresh bool, entries
 		if sum == nil {
 			continue
 		}
-		dayIDs = append(dayIDs, sum.ID[:shortIDLen])
+		dayIDs = append(dayIDs, shortID(sum.ID))
 		body, _, _ := strings.Cut(sum.Body, "\n\n_Covers ")
 		body, _, _ = strings.Cut(body, "\n\n"+openHeading)
 		body = reCiteGroup.ReplaceAllString(body, "") // entry citations stay in the day summary
 		parts = append(parts, fmt.Sprintf("D%d (%s):\n%s", len(dayIDs), days[i], body))
-		footer = append(footer, fmt.Sprintf("%s [%s]", days[i], sum.ID[:shortIDLen]))
+		footer = append(footer, fmt.Sprintf("%s [%s]", days[i], shortID(sum.ID)))
 	}
 	prompt := "Write a short overview of this period for a teammate catching up, from the daily summaries below. " +
 		"Use at most 15 bullets in total, under the headings Themes, Decisions, and Problems and fixes; " +
@@ -285,7 +292,9 @@ func summaryKey(f Filter) (string, error) {
 			parts = append(parts, kv[0]+" "+kv[1])
 		}
 	}
-	for _, t := range f.Tags {
+	tags := slices.Clone(f.Tags)
+	slices.Sort(tags)
+	for _, t := range tags {
 		parts = append(parts, "tag "+t)
 	}
 	return "Summary: " + strings.Join(parts, ", "), nil
@@ -293,11 +302,10 @@ func summaryKey(f Filter) (string, error) {
 
 // summarizeEntries sends the entries to Gemma, in parts if they are long,
 // and combines the part summaries into one.
-func summarizeEntries(s *Store, ai *AI, entries []Entry) (string, error) {
+func summarizeEntries(ai *AI, entries []Entry, lines []string) (string, error) {
 	var parts []string
 	var cur strings.Builder
-	for n, e := range entries {
-		line := entryLine(s, n, e)
+	for _, line := range lines {
 		if cur.Len()+len(line) > summaryPartChars && cur.Len() > 0 {
 			parts = append(parts, cur.String())
 			cur.Reset()
@@ -370,7 +378,7 @@ func citeIDs(text string, entries []Entry) (string, int) {
 			}
 			if !seen[n] && len(keep) < maxCitesPerBullet {
 				seen[n] = true
-				keep = append(keep, entries[n-1].ID[:shortIDLen])
+				keep = append(keep, shortID(entries[n-1].ID))
 			}
 		}
 		if len(keep) == 0 {
@@ -401,7 +409,7 @@ func stillOpen(entries []Entry) string {
 			more++
 			continue
 		}
-		lines = append(lines, fmt.Sprintf("* %s [%s]", e.Title, e.ID[:shortIDLen]))
+		lines = append(lines, fmt.Sprintf("* %s [%s]", e.Title, shortID(e.ID)))
 	}
 	if len(lines) == 0 {
 		return ""
@@ -442,7 +450,7 @@ func entryLine(s *Store, n int, e Entry) string {
 	if e.Status == "closed" {
 		line += " (closed"
 		if e.ClosedAt != "" {
-			line += " " + localTime(e.ClosedAt)[:10]
+			line += " " + localDate(e.ClosedAt)
 		}
 		if by, err := s.Get(e.ClosedBy); err == nil && by.Body != "" {
 			line += ": " + truncate(oneLine(by.Body), 200)
@@ -453,7 +461,7 @@ func entryLine(s *Store, n int, e Entry) string {
 	}
 	for _, id := range e.SupersededBy {
 		if by, err := s.Get(id); err == nil {
-			line += fmt.Sprintf(" (replaced %s by: %s)", localTime(by.TS)[:10], by.Title)
+			line += fmt.Sprintf(" (replaced %s by: %s)", localDate(by.TS), by.Title)
 		}
 	}
 	line += ": " + truncate(oneLine(e.Body), 600)

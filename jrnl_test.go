@@ -1503,11 +1503,27 @@ extra    = { reasoning_effort = "low", kwargs = { thinking = false } }
 	if got := lastChat("JRNL_CHAT_URL="+e.url+"/v1", "JRNL_CHAT_MODEL=env/model"); got["auth"] == "Bearer k-conf" {
 		t.Errorf("the config's key went to the URL set by JRNL_CHAT_URL: %v", got)
 	}
-	// JRNL_CHAT_KEY from the env file still replaces the provider's key.
+	// JRNL_CHAT_KEY in the environment wins over the provider's key.
+	if got := lastChat("JRNL_CHAT_KEY=k-env"); got["auth"] != "Bearer k-env" {
+		t.Errorf("JRNL_CHAT_KEY in the environment should win over the provider's key, got %v", got["auth"])
+	}
+	// When the provider's key comes from the env file, JRNL_CHAT_KEY there still wins.
 	envFile := filepath.Join(t.TempDir(), ".env")
-	os.WriteFile(envFile, []byte("JRNL_CHAT_KEY=k-file\n"), 0o600)
-	if got := lastChat("JRNL_ENV_FILE=" + envFile); got["auth"] != "Bearer k-file" {
-		t.Errorf("JRNL_CHAT_KEY in the env file should win over the provider's key, got %v", got["auth"])
+	os.WriteFile(envFile, []byte("MY_GATEWAY_KEY=k-file-prov\nJRNL_CHAT_KEY=k-file\n"), 0o600)
+	e.extra = []string{"JRNL_ENV_FILE=" + envFile}
+	e.must("", "search", "Login")
+	if got := e.ai.chatReqs[len(e.ai.chatReqs)-1]; got["auth"] != "Bearer k-file" {
+		t.Errorf("JRNL_CHAT_KEY in the env file should win over the provider's key there, got %v", got["auth"])
+	}
+	// When the provider's key is already in the environment, an unanswered env
+	// pipe is not touched.
+	pipe := filepath.Join(t.TempDir(), ".env")
+	if err := syscall.Mkfifo(pipe, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if got := lastChat("JRNL_ENV_FILE=" + pipe); got["auth"] != "Bearer k-conf" || time.Since(start) > 5*time.Second {
+		t.Errorf("provider key in env should not wait on env pipe: %v after %v", got["auth"], time.Since(start))
 	}
 
 	e.extra = []string{"JRNL_EMBED_URL=", "JRNL_EMBED_MODEL="} // the config's embedder, not the test default
@@ -2690,5 +2706,173 @@ func TestPruneRemovesUnusedVectors(t *testing.T) {
 	e.extra = []string{"JRNL_EMBED_MODEL=tried-once"}
 	if doc := e.must("", "doctor"); !strings.Contains(doc, "1 item(s) waiting") {
 		t.Errorf("the pruned model should have the entry to embed again:\n%s", doc)
+	}
+}
+
+func TestParseOrder(t *testing.T) {
+	cases := []struct {
+		in   string
+		n    int
+		want []int
+		ok   bool
+	}{
+		{"[2, 0, 1]", 5, []int{2, 0, 1}, true},
+		{"[]", 5, nil, true},
+		{"```json\n[]\n```", 5, nil, true},
+		{"Top 3 entries: [0, 2, 0, 9, -1]", 5, []int{0, 2}, true},
+		{"[note] Best matches: [1, 3]", 5, []int{1, 3}, true},
+		{"None of the 5 entries match.", 5, nil, false},
+		{"[99]", 5, nil, false},
+	}
+	for _, c := range cases {
+		got, ok := parseOrder(c.in, c.n)
+		if ok != c.ok || !slices.Equal(got, c.want) {
+			t.Errorf("parseOrder(%q, %d) = (%v, %v), want (%v, %v)", c.in, c.n, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestPostBadURLDoesNotPanic(t *testing.T) {
+	ai := &AI{hc: &http.Client{Timeout: time.Second}, attempts: 2}
+	if err := ai.post("://bad url", secret{}, []byte(`{}`), &struct{}{}); err == nil {
+		t.Fatal("want error for malformed URL")
+	}
+}
+
+func TestLikeWildcardsEscaped(t *testing.T) {
+	t.Setenv("JRNL_HOME", t.TempDir())
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	e1 := Entry{ID: "01AAAAAAAAAAAAAAAAAAAAAAAA", TS: "2026-11-19T12:00:00Z", Project: "test", Kind: "note",
+		Title: "one", Body: "one", Files: []string{"src/fooXbar.go"}}
+	e2 := Entry{ID: "01BBBBBBBBBBBBBBBBBBBBBBBB", TS: "2026-11-19T12:01:00Z", Project: "test", Kind: "note",
+		Title: "two", Body: "two", Files: []string{"src/foo_bar.go"}}
+	for _, e := range []Entry{e1, e2} {
+		if err := s.Insert(e, []Chunk{{Modality: "text"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Resolve("%"); err == nil {
+		t.Error("Resolve('%') should not match arbitrary entries")
+	}
+	if _, err := s.Resolve("01_"); err == nil {
+		t.Error("Resolve('01_') should not treat _ as a wildcard")
+	}
+	es, err := s.List(Filter{File: "foo_bar.go"}, 10, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(es) != 1 || es[0].ID != e2.ID {
+		t.Errorf("--file foo_bar.go matched %d entries, want only foo_bar.go", len(es))
+	}
+}
+
+func TestMemIndexLateCaptionAndManyTerms(t *testing.T) {
+	t.Setenv("JRNL_HOME", t.TempDir())
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	// Build an entry with >260 distinct words to exercise matched[] > 255.
+	var words []string
+	for i := range 270 {
+		words = append(words, fmt.Sprintf("tok%03d", i))
+	}
+	body := strings.Join(words, " ")
+	e := Entry{
+		ID: "01AAAAAAAAAAAAAAAAAAAAAAAA", TS: "2026-11-19T12:00:00Z", Project: "test", Kind: "note",
+		Title: "many", Body: body,
+		Assets: []Asset{{Hash: "h1", Ext: ".png", Mime: "image/png", Name: "shot.png", Bytes: 10}},
+	}
+	if err := s.Insert(e, []Chunk{{Modality: "text"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetDescription("h1", "chart"); err != nil {
+		t.Fatal(err)
+	}
+	// Embed only the text chunk first, then build the index.
+	var textChunk, capChunk int64
+	if err := s.db.QueryRow(`SELECT id FROM chunks WHERE entry_id = ? AND modality = 'text'`, e.ID).Scan(&textChunk); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.QueryRow(`SELECT id FROM chunks WHERE entry_id = ? AND modality = 'caption'`, e.ID).Scan(&capChunk); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetVec(textChunk, []float32{1, 0, 0, 0}, "m@h"); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := buildMemIndex(s, "m@h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Now embed the caption chunk later without modifying entries_fts.
+	if err := s.SetVec(capChunk, []float32{0, 1, 0, 0}, "m@h"); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.loadVecs(s); err != nil {
+		t.Fatal(err)
+	}
+	cands := idx.rank("unrelated", []float32{0, 1, 0, 0}, nil, "")
+	if len(cands) != 1 || cands[0].match != "caption:h1" || cands[0].sim < 0.99 {
+		t.Errorf("late caption vector not loaded incrementally: %+v", cands)
+	}
+	// A query with 270 distinct terms must match all 270 without uint8 overflow.
+	cands = idx.rank(body, nil, nil, "")
+	if len(cands) != 1 || !cands[0].allTerms {
+		t.Errorf("270-term query failed allTerms check: %+v", cands)
+	}
+}
+
+func TestServerUnloadSkipsBackfilling(t *testing.T) {
+	t.Setenv("JRNL_HOME", t.TempDir())
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sv := newServer(&AI{})
+	defer sv.stop()
+	sv.projects["test"] = &served{s: s, used: time.Now().Add(-time.Hour), backfilling: true}
+	sv.unload(time.Now())
+	if sv.projects["test"] == nil {
+		t.Fatal("unload closed a journal whose backfill is still running")
+	}
+	sv.projects["test"].backfilling = false
+	sv.unload(time.Now())
+	if sv.projects["test"] != nil {
+		t.Fatal("unload did not close idle journal once backfill finished")
+	}
+}
+
+func TestSummarizeKeepsOldSummaryOnFailure(t *testing.T) {
+	e := newEnv(t)
+	e.must("Fixed the login redirect loop.", "add", "--kind", "bug")
+	first := e.must("", "summarize", "--on", "today")
+	if !strings.Contains(first, "Summary:") {
+		t.Fatalf("unexpected summary: %s", first)
+	}
+	e.ai.fail.Store(true)
+	if _, _, err := e.run("", "summarize", "--on", "today", "--refresh"); err == nil {
+		t.Fatal("refresh should fail while chat API is down")
+	}
+	// The previously saved summary must still exist and be reused.
+	e.ai.fail.Store(false)
+	callsBefore := e.ai.summaryCalls.Load()
+	again := e.must("", "summarize", "--on", "today")
+	if again != first || e.ai.summaryCalls.Load() != callsBefore {
+		t.Errorf("old summary was lost on failed refresh (calls %d -> %d)", callsBefore, e.ai.summaryCalls.Load())
+	}
+}
+
+func TestInvalidProjectFlagRefused(t *testing.T) {
+	e := newEnv(t)
+	e.dir = t.TempDir()
+	for _, bad := range []string{"../escape", "Foo_Bar"} {
+		if _, errOut, err := e.run("", "where", "--project", bad); err == nil || !strings.Contains(errOut, "--project") {
+			t.Errorf("--project %q should be refused, got %v %q", bad, err, errOut)
+		}
 	}
 }

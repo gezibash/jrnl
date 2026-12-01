@@ -16,3 +16,17 @@ func TestCiteIDs(t *testing.T) {
 		t.Errorf("got %q (dropped %d)\nwant %q (dropped 2)", got, dropped, want)
 	}
 }
+
+func TestSummaryKeySortsTags(t *testing.T) {
+	a, err := summaryKey(Filter{On: "2026-11-19", Tags: []string{"zeta", "alpha"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := summaryKey(Filter{On: "2026-11-19", Tags: []string{"alpha", "zeta"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a != b {
+		t.Errorf("tag order changed summaryKey: %q vs %q", a, b)
+	}
+}

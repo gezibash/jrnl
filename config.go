@@ -231,9 +231,6 @@ func (s secret) get() string {
 		return s.val
 	}
 	if s.override != "" {
-		if os.Getenv(s.override) == "" {
-			loadEnv()
-		}
 		if v := os.Getenv(s.override); v != "" {
 			return v
 		}
@@ -245,7 +242,13 @@ func (s secret) get() string {
 	if v, ok := os.LookupEnv(s.ref); ok {
 		return v
 	}
-	return envVar(s.ref)
+	loadEnv()
+	if s.override != "" {
+		if v := os.Getenv(s.override); v != "" {
+			return v
+		}
+	}
+	return os.Getenv(s.ref)
 }
 
 // envVar is the variable from the environment, or else from the env file.
