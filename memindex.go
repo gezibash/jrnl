@@ -3,26 +3,29 @@ package main
 import (
 	"container/heap"
 	"database/sql"
+	"encoding/binary"
 	"math"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 // memIndex is everything jrnl searches, in memory: an inverted index of each
 // entry's words for BM25, and the int8-quantized vectors stored for its text.
 type memIndex struct {
-	ids      []string
-	docByID  map[string]int32
-	ts       []string // when each entry happened, for --newest and --oldest
-	postings map[string][]posting
-	docLen   []int32
-	norm     []float32 // BM25's length factor per entry: k1*(1-b+b*len/avg)
-	totalLen int64
-	maxRowid int64 // entries' last rowid, to add new entries alone
-	textLen  int64 // characters indexed, as SQL length() counts them
+	ids        []string
+	docByID    map[string]int32
+	ts         []string // when each entry happened, for --newest and --oldest
+	postings   map[string][]posting
+	docLen     []int32
+	norm       []float32 // BM25's length factor per entry: k1*(1-b+b*len/avg)
+	totalLen   int64
+	maxRowid   int64 // entries' last rowid, to add new entries alone
+	deletedGen int64 // meta.deleted_gen when built, to spot deletes in O(1)
 
 	// Vectors made by embedder, at most one per entry: row i belongs to
 	// entry vecDoc[i] and is vecs[i*dim:(i+1)*dim] times scale[i]. int8
@@ -49,50 +52,122 @@ type posting struct {
 // buildMemIndex indexes every entry's searchable text (title, body, tags)
 // and loads the vectors embedder stored for them.
 func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
+	var gen int64
+	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'deleted_gen'`).Scan(&gen); err != nil {
+		return nil, err
+	}
 	m := &memIndex{
-		docByID:  map[string]int32{},
-		postings: map[string][]posting{},
-		embedder: embedder,
+		docByID:    map[string]int32{},
+		postings:   map[string][]posting{},
+		embedder:   embedder,
+		deletedGen: gen,
 	}
 	return m, m.addSince(s)
 }
 
 // addSince adds the entry rows written after the last one indexed.
 func (m *memIndex) addSince(s *Store) error {
-	rows, err := s.db.Query(`SELECT e.rowid, e.id, e.title, e.body,
-		COALESCE((SELECT group_concat(tag, ' ') FROM tags WHERE entry_id = e.id), ''),
-		length(e.id)+length(e.title)+length(e.body), e.ts
-		FROM entries e WHERE e.rowid > ? ORDER BY e.rowid`, m.maxRowid)
+	cold := len(m.ids) == 0
+	rows, err := s.db.Query(`SELECT rowid, id, title, body, ts FROM entries WHERE rowid > ? ORDER BY rowid`, m.maxRowid)
 	if err != nil {
 		return err
 	}
-	var ids, texts, tss []string
+	var ids, titles, bodies, tss []string
 	for rows.Next() {
-		var id, title, body, tags, ts string
-		var n int64
-		if err := rows.Scan(&m.maxRowid, &id, &title, &body, &tags, &n, &ts); err != nil {
+		var id, title, body, ts string
+		if err := rows.Scan(&m.maxRowid, &id, &title, &body, &ts); err != nil {
 			rows.Close()
 			return err
 		}
-		ids, tss = append(ids, id), append(tss, ts)
-		texts = append(texts, strings.Join([]string{title, body, tags}, "\n"))
-		m.textLen += n
+		ids = append(ids, id)
+		titles = append(titles, title)
+		bodies = append(bodies, body)
+		tss = append(tss, ts)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(texts) == 0 {
+	nNew := len(ids)
+	if nNew == 0 {
 		return nil
 	}
-	docs := make([]docTerms, len(texts))
-	parallel(len(texts), func(i int) { docs[i] = countTerms(texts[i]) })
+
+	baseDoc := int32(len(m.ids))
+	if cold {
+		m.docByID = make(map[string]int32, nNew)
+	}
+	m.ids = append(m.ids, ids...)
+	m.ts = append(m.ts, tss...)
+	m.has = append(m.has, make([]bool, nNew)...)
+	for i, id := range ids {
+		m.docByID[id] = baseDoc + int32(i)
+	}
+
+	// Fetch tags in a flat scan (cold build) or batched IN lookup (incremental)
+	// instead of running a correlated subquery per entry.
+	docTags := make([][]string, nNew)
+	if cold {
+		trows, err := s.db.Query(`SELECT entry_id, tag FROM tags`)
+		if err != nil {
+			return err
+		}
+		for trows.Next() {
+			var id, tag string
+			if err := trows.Scan(&id, &tag); err != nil {
+				trows.Close()
+				return err
+			}
+			if doc, ok := m.docByID[id]; ok {
+				docTags[doc] = append(docTags[doc], tag)
+			}
+		}
+		trows.Close()
+		if err := trows.Err(); err != nil {
+			return err
+		}
+	} else {
+		for start := 0; start < nNew; start += 500 {
+			batch := ids[start:min(start+500, nNew)]
+			trows, err := s.db.Query(`SELECT entry_id, tag FROM tags WHERE entry_id IN (`+inMarks(len(batch))+`)`, anyStrings(batch)...)
+			if err != nil {
+				return err
+			}
+			for trows.Next() {
+				var id, tag string
+				if err := trows.Scan(&id, &tag); err != nil {
+					trows.Close()
+					return err
+				}
+				if doc, ok := m.docByID[id]; ok && doc >= baseDoc {
+					docTags[doc-baseDoc] = append(docTags[doc-baseDoc], tag)
+				}
+			}
+			trows.Close()
+			if err := trows.Err(); err != nil {
+				return err
+			}
+		}
+	}
+
+	docs := make([]docTerms, nNew)
+	parallel(nNew, 256, func(lo, hi int) {
+		cache := make(map[string]string, 512)
+		buf := make([]string, 0, 256)
+		for i := lo; i < hi; i++ {
+			buf = buf[:0]
+			buf = appendTokens(buf, titles[i], cache)
+			buf = appendTokens(buf, bodies[i], cache)
+			for _, tag := range docTags[i] {
+				buf = appendTokens(buf, tag, cache)
+			}
+			docs[i] = packTerms(buf)
+		}
+	})
+
+	m.docLen = slices.Grow(m.docLen, nNew)
 	for i, d := range docs {
-		doc := int32(len(m.ids))
-		m.ids = append(m.ids, ids[i])
-		m.docByID[ids[i]] = doc
-		m.ts = append(m.ts, tss[i])
-		m.has = append(m.has, false)
+		doc := baseDoc + int32(i)
 		for j, t := range d.terms {
 			m.postings[t] = append(m.postings[t], posting{doc, d.tf[j]})
 		}
@@ -100,7 +175,11 @@ func (m *memIndex) addSince(s *Store) error {
 		m.totalLen += int64(d.n)
 	}
 	avg := float64(m.totalLen) / float64(len(m.ids))
-	m.norm = make([]float32, len(m.ids))
+	if cap(m.norm) < len(m.ids) {
+		m.norm = make([]float32, len(m.ids))
+	} else {
+		m.norm = m.norm[:len(m.ids)]
+	}
 	for i, n := range m.docLen {
 		m.norm[i] = float32(bm25k1 * (1 - bm25b + bm25b*float64(n)/avg))
 	}
@@ -125,32 +204,32 @@ func (m *memIndex) loadVecs(s *Store) error {
 		if err != nil {
 			return err
 		}
-		return m.scanVecs(rows)
+		return m.scanVecs(rows, len(want))
 	}
 	for start := 0; start < len(want); start += 500 {
 		batch := want[start:min(start+500, len(want))]
-		marks := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
 		args := make([]any, 0, len(batch)+1)
 		args = append(args, m.embedder)
 		for _, id := range batch {
 			args = append(args, id)
 		}
-		rows, err := s.db.Query(`SELECT entry_id, vec FROM vectors WHERE embedder = ? AND entry_id IN (`+marks+`)`, args...)
+		rows, err := s.db.Query(`SELECT entry_id, vec FROM vectors WHERE embedder = ? AND entry_id IN (`+inMarks(len(batch))+`)`, args...)
 		if err != nil {
 			return err
 		}
-		if err := m.scanVecs(rows); err != nil {
+		if err := m.scanVecs(rows, len(batch)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (m *memIndex) scanVecs(rows *sql.Rows) error {
+func (m *memIndex) scanVecs(rows *sql.Rows, hint int) error {
 	defer rows.Close()
+	grown := false
 	for rows.Next() {
 		var id string
-		var blob []byte
+		var blob sql.RawBytes
 		if err := rows.Scan(&id, &blob); err != nil {
 			return err
 		}
@@ -158,14 +237,23 @@ func (m *memIndex) scanVecs(rows *sql.Rows) error {
 		if !ok || m.has[doc] {
 			continue
 		}
-		v := decodeVec(blob)
-		if m.dim == 0 {
-			m.dim = len(v)
-		}
-		if len(v) != m.dim {
+		dim := len(blob) / 4
+		if dim == 0 || len(blob)%4 != 0 {
 			continue
 		}
-		m.vecs, m.scale = appendInt8(m.vecs, m.scale, v)
+		if m.dim == 0 {
+			m.dim = dim
+		}
+		if dim != m.dim {
+			continue
+		}
+		if !grown {
+			m.vecs = slices.Grow(m.vecs, hint*m.dim)
+			m.scale = slices.Grow(m.scale, hint)
+			m.vecDoc = slices.Grow(m.vecDoc, hint)
+			grown = true
+		}
+		m.vecs, m.scale = appendInt8Bytes(m.vecs, m.scale, blob)
 		m.vecDoc = append(m.vecDoc, doc)
 		m.has[doc] = true
 	}
@@ -190,63 +278,149 @@ type docTerms struct {
 	n     int32
 }
 
-// countTerms counts terms by sorting them: no map per entry.
-func countTerms(text string) docTerms {
-	var all []string
-	eachTerm(text, func(t string) { all = append(all, t) })
-	sort.Strings(all)
-	d := docTerms{n: int32(len(all))}
-	for i := 0; i < len(all); {
-		j := i
-		for j < len(all) && all[j] == all[i] {
+// packTerms sorts buf in place and returns its distinct terms with counts.
+func packTerms(buf []string) docTerms {
+	d := docTerms{n: int32(len(buf))}
+	if len(buf) == 0 {
+		return d
+	}
+	slices.Sort(buf)
+	uniq := 1
+	for i := 1; i < len(buf); i++ {
+		if buf[i] != buf[i-1] {
+			uniq++
+		}
+	}
+	d.terms = make([]string, 0, uniq)
+	d.tf = make([]int32, 0, uniq)
+	for i := 0; i < len(buf); {
+		j := i + 1
+		for j < len(buf) && buf[j] == buf[i] {
 			j++
 		}
-		d.terms = append(d.terms, all[i])
+		d.terms = append(d.terms, buf[i])
 		d.tf = append(d.tf, int32(j-i))
 		i = j
 	}
 	return d
 }
 
-// parallel calls fn(i) for i in [0, n), split across the cores.
-func parallel(n int, fn func(int)) {
-	parts := min(runtime.GOMAXPROCS(0), max(1, n/256))
+// parallel runs fn(lo, hi) over [0, n) split into chunks of at least grain.
+func parallel(n, grain int, fn func(lo, hi int)) {
+	parts := min(runtime.GOMAXPROCS(0), max(1, n/grain))
+	if parts == 1 {
+		fn(0, n)
+		return
+	}
 	var wg sync.WaitGroup
 	for p := range parts {
 		lo, hi := p*n/parts, (p+1)*n/parts
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := lo; i < hi; i++ {
-				fn(i)
-			}
+			fn(lo, hi)
 		}()
 	}
 	wg.Wait()
 }
 
-// current reports whether the index still matches the entries table, by
-// row count, total text length and the entry in the last row. SQLite reuses
-// the rowid of a deleted last row, so new rows alone do not show a delete.
+// current reports whether no entry has been deleted since the index was built
+// (entries are immutable once inserted).
 func (m *memIndex) current(s *Store) (bool, error) {
-	var rows, maxRowid int64
-	var textLen float64
-	err := s.db.QueryRow(`SELECT count(*), coalesce(max(rowid), 0),
-		total(length(id)+length(title)+length(body)) FROM entries`).Scan(&rows, &maxRowid, &textLen)
-	if err != nil {
+	var gen int64
+	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'deleted_gen'`).Scan(&gen); err != nil {
 		return false, err
 	}
-	if rows != int64(len(m.ids)) || maxRowid != m.maxRowid || int64(textLen) != m.textLen {
-		return false, nil
+	return gen == m.deletedGen, nil
+}
+
+// appendTokens extracts lowercased, Porter-stemmed runs of letters and digits
+// from text into dst, using cache to avoid repeated lowercasing/stemming.
+func appendTokens(dst []string, text string, cache map[string]string) []string {
+	var low [64]byte
+	for i := 0; i < len(text); {
+		c := text[i]
+		if c < utf8.RuneSelf {
+			if !isASCIIWord(c) {
+				i++
+				continue
+			}
+			start := i
+			asciiOnly := true
+			for i < len(text) {
+				b := text[i]
+				if b < utf8.RuneSelf {
+					if !isASCIIWord(b) {
+						break
+					}
+					i++
+				} else {
+					r, sz := utf8.DecodeRuneInString(text[i:])
+					if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+						break
+					}
+					asciiOnly = false
+					i += sz
+				}
+			}
+			dst = append(dst, stemCached(text[start:i], asciiOnly, &low, cache))
+			continue
+		}
+		r, sz := utf8.DecodeRuneInString(text[i:])
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+			i += sz
+			continue
+		}
+		start := i
+		i += sz
+		for i < len(text) {
+			if text[i] < utf8.RuneSelf {
+				if !isASCIIWord(text[i]) {
+					break
+				}
+				i++
+			} else {
+				r, sz := utf8.DecodeRuneInString(text[i:])
+				if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+					break
+				}
+				i += sz
+			}
+		}
+		dst = append(dst, stemCached(text[start:i], false, &low, cache))
 	}
-	if rows == 0 {
-		return true, nil
+	return dst
+}
+
+func isASCIIWord(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func stemCached(w string, asciiOnly bool, low *[64]byte, cache map[string]string) string {
+	if asciiOnly && len(w) <= len(low) {
+		n := len(w)
+		for i := range n {
+			b := w[i]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			low[i] = b
+		}
+		if t, ok := cache[string(low[:n])]; ok {
+			return t
+		}
+		raw := string(low[:n])
+		t := stem(raw)
+		cache[raw] = t
+		return t
 	}
-	var last string
-	if err := s.db.QueryRow(`SELECT id FROM entries WHERE rowid = ?`, maxRowid).Scan(&last); err != nil {
-		return false, err
+	raw := strings.ToLower(w)
+	if t, ok := cache[raw]; ok {
+		return t
 	}
-	return last == m.ids[len(m.ids)-1], nil
+	t := stem(raw)
+	cache[raw] = t
+	return t
 }
 
 // eachTerm calls fn with each indexed term of text: lowercased runs of
@@ -274,10 +448,11 @@ func queryTerms(q string) []string {
 	seen := map[string]bool{}
 	start := -1
 	add := func(w string) {
-		if stopwords[strings.ToLower(w)] {
+		lw := strings.ToLower(w)
+		if stopwords[lw] {
 			return
 		}
-		t := stem(strings.ToLower(w))
+		t := stem(lw)
 		if !seen[t] {
 			seen[t] = true
 			terms = append(terms, t)
@@ -424,19 +599,18 @@ func (m *memIndex) byDate(matched []uint16, terms int, oldest bool) []int32 {
 // across the cores: 20,000 x 384 is 8 million multiplications.
 func (m *memIndex) similarities(q []float32) []float32 {
 	sims := make([]float32, len(m.ids))
-	if m.dim == 0 {
+	if m.dim == 0 || len(m.vecDoc) == 0 {
 		return sims
 	}
 	q8, qs := appendInt8(nil, nil, q)
-	rowSims := make([]float32, len(m.vecDoc))
-	parallel(len(m.vecDoc), func(i int) {
-		rowSims[i] = qs[0] * m.scale[i] * float32(dot8(q8, m.vecs[i*m.dim:(i+1)*m.dim]))
-	})
-	for i, doc := range m.vecDoc {
-		if rowSims[i] > sims[doc] {
-			sims[doc] = rowSims[i]
+	qScale := qs[0]
+	dim := m.dim
+	parallel(len(m.vecDoc), 256, func(lo, hi int) {
+		for i := lo; i < hi; i++ {
+			doc := m.vecDoc[i]
+			sims[doc] = qScale * m.scale[i] * float32(dot8(q8, m.vecs[i*dim:(i+1)*dim]))
 		}
-	}
+	})
 	return sims
 }
 
@@ -452,6 +626,26 @@ func appendInt8(dst []int8, scales []float32, v []float32) ([]int8, []float32) {
 	}
 	k := 127 / top
 	for _, x := range v {
+		dst = append(dst, int8(math.Round(float64(x*k))))
+	}
+	return dst, append(scales, top/127)
+}
+
+// appendInt8Bytes quantizes little-endian float32 bytes directly to int8
+// without allocating an intermediate []float32.
+func appendInt8Bytes(dst []int8, scales []float32, blob []byte) ([]int8, []float32) {
+	n := len(blob) / 4
+	var top float32
+	for i := range n {
+		x := math.Float32frombits(binary.LittleEndian.Uint32(blob[4*i:]))
+		top = max(top, x, -x)
+	}
+	if top == 0 {
+		top = 1
+	}
+	k := 127 / top
+	for i := range n {
+		x := math.Float32frombits(binary.LittleEndian.Uint32(blob[4*i:]))
 		dst = append(dst, int8(math.Round(float64(x*k))))
 	}
 	return dst, append(scales, top/127)

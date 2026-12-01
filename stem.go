@@ -14,7 +14,15 @@ func stem(w string) string {
 			return w
 		}
 	}
-	s := stemmer{b: []byte(w), k: len(w) - 1}
+	var stack [64]byte
+	var b []byte
+	if len(w) <= len(stack) {
+		b = stack[:len(w)]
+		copy(b, w)
+	} else {
+		b = []byte(w)
+	}
+	s := stemmer{b: b, k: len(w) - 1}
 	s.step1()
 	s.replace(1, [][2]string{{"ational", "ate"}, {"tional", "tion"}, {"enci", "ence"}, {"anci", "ance"}, {"izer", "ize"},
 		{"bli", "ble"}, {"alli", "al"}, {"entli", "ent"}, {"eli", "e"}, {"ousli", "ous"}, {"ization", "ize"},
@@ -24,6 +32,9 @@ func stem(w string) string {
 		{"ful", ""}, {"ness", ""}})
 	s.step4()
 	s.step5()
+	if s.k+1 == len(w) && string(s.b[:s.k+1]) == w {
+		return w
+	}
 	return string(s.b[:s.k+1])
 }
 

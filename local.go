@@ -309,6 +309,18 @@ func fetchModel(dir string) error {
 // says, counted again, and shortened until it fits (about two rounds; only
 // long texts pay).
 func fitTokens(p *pipelines.FeatureExtractionPipeline, texts []string) []string {
+	// WordPiece produces at most one token per byte, so short inputs cannot
+	// exceed localMaxTokens and skip the extra tokenization pass.
+	anyLong := false
+	for _, t := range texts {
+		if len(t) > localMaxTokens {
+			anyLong = true
+			break
+		}
+	}
+	if !anyLong {
+		return texts
+	}
 	count := func(xs []string) []int {
 		batch := backends.NewBatch(len(xs))
 		defer batch.Destroy()

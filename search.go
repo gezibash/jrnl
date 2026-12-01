@@ -58,15 +58,30 @@ func (s *Store) allowed(f Filter) (map[string]bool, error) {
 	return only, nil
 }
 
-// hits loads the entries of ranked candidates, each with the passage of its
-// body that has a word of q.
+// hits loads the entries of ranked candidates in batch, each with the passage
+// of its body that has a word of q.
 func (s *Store) hits(cands []candidate, q string) ([]Hit, error) {
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(cands))
+	for i, c := range cands {
+		ids[i] = c.id
+	}
+	entries, err := s.getMany(ids)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]Entry, len(entries))
+	for _, e := range entries {
+		byID[e.ID] = e
+	}
 	terms := queryTerms(q)
-	hits := make([]Hit, 0, len(cands))
+	hits := make([]Hit, 0, len(entries))
 	for _, c := range cands {
-		e, err := s.Get(c.id)
-		if err != nil {
-			return nil, err
+		e, ok := byID[c.id]
+		if !ok {
+			continue
 		}
 		hits = append(hits, Hit{Entry: e, Score: c.score, Sim: c.sim, Via: c.via, Snippet: snippet(e.Body, terms)})
 	}

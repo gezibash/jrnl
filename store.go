@@ -39,13 +39,16 @@ var schema = []string{
 		closed_at TEXT NOT NULL DEFAULT '',
 		closed_by TEXT NOT NULL DEFAULT '' -- the entry holding the closing note
 	)`,
-	`CREATE INDEX IF NOT EXISTS entries_ts ON entries(ts)`,
+	`CREATE INDEX IF NOT EXISTS entries_ts ON entries(ts, id)`,
+	`CREATE INDEX IF NOT EXISTS entries_kind_ts ON entries(kind, ts, id)`,
+	`CREATE INDEX IF NOT EXISTS entries_status_ts ON entries(status, ts, id) WHERE status != ''`,
+	`CREATE INDEX IF NOT EXISTS entries_session_ts ON entries(session, ts) WHERE session != ''`,
 	`CREATE TABLE IF NOT EXISTS tags (
 		entry_id TEXT NOT NULL REFERENCES entries(id),
 		tag TEXT NOT NULL,
 		PRIMARY KEY (entry_id, tag)
 	)`,
-	`CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag)`,
+	`CREATE INDEX IF NOT EXISTS tags_tag ON tags(tag, entry_id)`,
 	// type: relates (--link), supersedes (src replaces dst: a thread of
 	// decisions) or closes (a close note and the entry it closed).
 	`CREATE TABLE IF NOT EXISTS links (
@@ -54,6 +57,7 @@ var schema = []string{
 		type TEXT NOT NULL DEFAULT 'relates',
 		PRIMARY KEY (src, dst)
 	)`,
+	`CREATE INDEX IF NOT EXISTS links_dst ON links(dst)`,
 	`CREATE TABLE IF NOT EXISTS files (
 		entry_id TEXT NOT NULL REFERENCES entries(id),
 		path TEXT NOT NULL,
@@ -68,6 +72,16 @@ var schema = []string{
 		vec BLOB NOT NULL,
 		PRIMARY KEY (entry_id, embedder)
 	)`,
+	// deleted_gen increments on every DELETE from entries so jrnl serve can
+	// detect deletes in O(1) without scanning all entry bodies.
+	`CREATE TABLE IF NOT EXISTS meta (
+		k TEXT PRIMARY KEY,
+		v INTEGER NOT NULL
+	)`,
+	`INSERT OR IGNORE INTO meta VALUES ('deleted_gen', 0)`,
+	`CREATE TRIGGER IF NOT EXISTS entries_after_delete AFTER DELETE ON entries BEGIN
+		UPDATE meta SET v = v + 1 WHERE k = 'deleted_gen';
+	END`,
 }
 
 // 1: first release. 2: open/closed status on entries. 3: text embedders
@@ -186,6 +200,8 @@ func Open(project string) (*Store, error) {
 				}
 			}
 			for _, q := range []string{
+				`DROP INDEX IF EXISTS entries_ts`,
+				`DROP INDEX IF EXISTS tags_tag`,
 				`DROP TABLE IF EXISTS entry_assets`,
 				`DROP TABLE IF EXISTS assets`,
 				`DROP TABLE IF EXISTS entries_fts`,
@@ -403,22 +419,173 @@ func (s *Store) Get(id string) (Entry, error) {
 	if err != nil {
 		return e, err
 	}
-	for _, q := range []struct {
-		dst *[]string
-		sql string
-	}{
-		{&e.Tags, `SELECT tag FROM tags WHERE entry_id = ? ORDER BY tag`},
-		{&e.Links, `SELECT dst FROM links WHERE src = ? AND type != 'supersedes' ORDER BY dst`},
-		{&e.LinkedFrom, `SELECT src FROM links WHERE dst = ? AND type != 'supersedes' ORDER BY src`},
-		{&e.Supersedes, `SELECT dst FROM links WHERE src = ? AND type = 'supersedes' ORDER BY dst`},
-		{&e.SupersededBy, `SELECT src FROM links WHERE dst = ? AND type = 'supersedes' ORDER BY src`},
-		{&e.Files, `SELECT path FROM files WHERE entry_id = ? ORDER BY path`},
-	} {
-		if *q.dst, err = s.strings(q.sql, id); err != nil {
-			return e, err
-		}
+	if e.Tags, err = s.strings(`SELECT tag FROM tags WHERE entry_id = ? ORDER BY tag`, id); err != nil {
+		return e, err
+	}
+	if err = s.loadLinksOut([]string{id}, map[string]*Entry{id: &e}); err != nil {
+		return e, err
+	}
+	if err = s.loadLinksIn([]string{id}, map[string]*Entry{id: &e}); err != nil {
+		return e, err
+	}
+	if e.Files, err = s.strings(`SELECT path FROM files WHERE entry_id = ? ORDER BY path`, id); err != nil {
+		return e, err
 	}
 	return e, nil
+}
+
+// getMany loads entries by ID in batch (5 queries per 500 IDs instead of
+// 5 queries per entry), preserving the order of ids and skipping any that
+// were deleted concurrently.
+func (s *Store) getMany(ids []string) ([]Entry, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if len(ids) == 1 {
+		e, err := s.Get(ids[0])
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []Entry{e}, nil
+	}
+	byID := make(map[string]*Entry, len(ids))
+	for start := 0; start < len(ids); start += 500 {
+		batch := ids[start:min(start+500, len(ids))]
+		marks := inMarks(len(batch))
+		args := anyStrings(batch)
+
+		rows, err := s.db.Query(`SELECT id, ts, project, session, author, kind, branch, commit_sha, title, body, status, closed_at, closed_by
+			FROM entries WHERE id IN (`+marks+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var e Entry
+			if err := rows.Scan(&e.ID, &e.TS, &e.Project, &e.Session, &e.Author, &e.Kind, &e.Branch, &e.Commit, &e.Title, &e.Body, &e.Status, &e.ClosedAt, &e.ClosedBy); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			byID[e.ID] = &e
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+
+		trows, err := s.db.Query(`SELECT entry_id, tag FROM tags WHERE entry_id IN (`+marks+`) ORDER BY entry_id, tag`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for trows.Next() {
+			var id, tag string
+			if err := trows.Scan(&id, &tag); err != nil {
+				trows.Close()
+				return nil, err
+			}
+			if e := byID[id]; e != nil {
+				e.Tags = append(e.Tags, tag)
+			}
+		}
+		if err := trows.Err(); err != nil {
+			trows.Close()
+			return nil, err
+		}
+		trows.Close()
+
+		if err := s.loadLinksOut(batch, byID); err != nil {
+			return nil, err
+		}
+		if err := s.loadLinksIn(batch, byID); err != nil {
+			return nil, err
+		}
+
+		frows, err := s.db.Query(`SELECT entry_id, path FROM files WHERE entry_id IN (`+marks+`) ORDER BY entry_id, path`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for frows.Next() {
+			var id, path string
+			if err := frows.Scan(&id, &path); err != nil {
+				frows.Close()
+				return nil, err
+			}
+			if e := byID[id]; e != nil {
+				e.Files = append(e.Files, path)
+			}
+		}
+		if err := frows.Err(); err != nil {
+			frows.Close()
+			return nil, err
+		}
+		frows.Close()
+	}
+	out := make([]Entry, 0, len(byID))
+	for _, id := range ids {
+		if e := byID[id]; e != nil {
+			out = append(out, *e)
+		}
+	}
+	return out, nil
+}
+
+func (s *Store) loadLinksOut(ids []string, byID map[string]*Entry) error {
+	rows, err := s.db.Query(`SELECT src, dst, type FROM links WHERE src IN (`+inMarks(len(ids))+`) ORDER BY src, dst`, anyStrings(ids)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var src, dst, typ string
+		if err := rows.Scan(&src, &dst, &typ); err != nil {
+			return err
+		}
+		if e := byID[src]; e != nil {
+			if typ == "supersedes" {
+				e.Supersedes = append(e.Supersedes, dst)
+			} else {
+				e.Links = append(e.Links, dst)
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) loadLinksIn(ids []string, byID map[string]*Entry) error {
+	rows, err := s.db.Query(`SELECT dst, src, type FROM links WHERE dst IN (`+inMarks(len(ids))+`) ORDER BY dst, src`, anyStrings(ids)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dst, src, typ string
+		if err := rows.Scan(&dst, &src, &typ); err != nil {
+			return err
+		}
+		if e := byID[dst]; e != nil {
+			if typ == "supersedes" {
+				e.SupersededBy = append(e.SupersededBy, src)
+			} else {
+				e.LinkedFrom = append(e.LinkedFrom, src)
+			}
+		}
+	}
+	return rows.Err()
+}
+
+func inMarks(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func anyStrings(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
 }
 
 func (s *Store) strings(q string, args ...any) ([]string, error) {
@@ -612,12 +779,21 @@ func (s *Store) Stats(f Filter) (total int, first, last string, by map[string][]
 	}
 	first, last = fp.String, lp.String
 	by = map[string][]Count{}
-	for name, q := range map[string]string{
-		"kind":   `SELECT e.kind, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`,
-		"tag":    `SELECT t.tag, count(*) FROM entries e JOIN tags t ON t.entry_id = e.id WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`,
-		"author": `SELECT e.author, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`,
+	tagQ := `SELECT t.tag, count(*) FROM entries e JOIN tags t ON t.entry_id = e.id WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`
+	tagArgs := args
+	if w == "1=1" {
+		// Cover directly from tags_tag without joining 20k+ entries.
+		tagQ, tagArgs = `SELECT tag, count(*) FROM tags GROUP BY 1 ORDER BY 2 DESC`, nil
+	}
+	for _, spec := range []struct {
+		name, q string
+		args    []any
+	}{
+		{"kind", `SELECT e.kind, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`, args},
+		{"tag", tagQ, tagArgs},
+		{"author", `SELECT e.author, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`, args},
 	} {
-		rows, qerr := s.db.Query(q, args...)
+		rows, qerr := s.db.Query(spec.q, spec.args...)
 		if qerr != nil {
 			return 0, "", "", nil, qerr
 		}
@@ -627,7 +803,7 @@ func (s *Store) Stats(f Filter) (total int, first, last string, by map[string][]
 				rows.Close()
 				return 0, "", "", nil, err
 			}
-			by[name] = append(by[name], c)
+			by[spec.name] = append(by[spec.name], c)
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()
@@ -656,18 +832,7 @@ func (s *Store) List(f Filter, limit int, oldest bool) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Entry, 0, len(ids))
-	for _, id := range ids {
-		e, err := s.Get(id)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, nil
+	return s.getMany(ids)
 }
 
 func scanIDs(rows *sql.Rows) ([]string, error) {

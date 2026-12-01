@@ -326,13 +326,13 @@ func (sv *server) project(name string) (*served, error) {
 	if v != p.version {
 		ok, err := false, error(nil)
 		if p.idx != nil {
-			if err := p.idx.addSince(p.s); err != nil {
-				return nil, err
-			}
 			if ok, err = p.idx.current(p.s); err != nil {
 				return nil, err
 			}
 			if ok {
+				if err := p.idx.addSince(p.s); err != nil {
+					return nil, err
+				}
 				if err := p.idx.loadVecs(p.s); err != nil {
 					return nil, err
 				}
