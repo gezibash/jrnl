@@ -18,5 +18,9 @@ for t in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64; do
 	tar -czf "dist/jrnl_${v}_${os}_${arch}.tar.gz" -C "$d" jrnl README.md LICENSE
 	rm -rf "$d"
 done
-(cd dist && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >checksums.txt)
+if command -v sha256sum >/dev/null 2>&1; then
+	(cd dist && sha256sum ./*.tar.gz | sed 's| \./| |' >checksums.txt)
+else
+	(cd dist && shasum -a 256 ./*.tar.gz | sed 's| \./| |' >checksums.txt)
+fi
 cat dist/checksums.txt
