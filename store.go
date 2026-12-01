@@ -2,16 +2,12 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	mrand "math/rand/v2"
-	"mime"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,49 +59,23 @@ var schema = []string{
 		path TEXT NOT NULL,
 		PRIMARY KEY (entry_id, path)
 	)`,
-	`CREATE TABLE IF NOT EXISTS assets (
-		hash TEXT PRIMARY KEY,
-		ext TEXT NOT NULL,
-		mime TEXT NOT NULL,
-		bytes INTEGER NOT NULL,
-		description TEXT, -- caption and/or transcript; NULL = not described yet
-		describe_error TEXT NOT NULL DEFAULT '' -- set when it can never be described
-	)`,
-	`CREATE TABLE IF NOT EXISTS entry_assets (
-		entry_id TEXT NOT NULL REFERENCES entries(id),
-		hash TEXT NOT NULL REFERENCES assets(hash),
-		name TEXT NOT NULL,
-		caption TEXT NOT NULL DEFAULT '',
-		PRIMARY KEY (entry_id, hash)
-	)`,
-	// One row per piece to embed. modality: text (the entry), caption (an
-	// attachment's description), or image / video / audio (the raw media,
-	// used only by search --like).
-	`CREATE TABLE IF NOT EXISTS chunks (
-		id INTEGER PRIMARY KEY,
-		entry_id TEXT NOT NULL REFERENCES entries(id),
-		hash TEXT NOT NULL DEFAULT '',
-		modality TEXT NOT NULL,
-		error TEXT NOT NULL DEFAULT '' -- set when the input can never embed
-	)`,
-	`CREATE UNIQUE INDEX IF NOT EXISTS chunks_piece ON chunks(entry_id, hash, modality)`,
-	// A piece's vector from each embedder (model and host) that has embedded
-	// it. One per embedder, so two of them at work on one journal (a server
-	// started under other settings, a trial of another model) each add
-	// their own and leave the other's alone; with one vector a piece, each
-	// re-embedded the whole journal after the other. A piece with none from
-	// the current embedder is pending.
+	// One vector per entry and embedder revision. Keeping the embedder column
+	// lets a future built-in model revision re-embed cleanly without mixing
+	// vectors; `jrnl reindex --prune` removes older ones.
 	`CREATE TABLE IF NOT EXISTS vectors (
-		chunk_id INTEGER NOT NULL REFERENCES chunks(id),
+		entry_id TEXT NOT NULL REFERENCES entries(id),
 		embedder TEXT NOT NULL,
 		vec BLOB NOT NULL,
-		PRIMARY KEY (chunk_id, embedder)
-	)`,
-	`CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-		entry_id UNINDEXED, title, body, tags, captions,
-		tokenize = 'porter unicode61'
+		PRIMARY KEY (entry_id, embedder)
 	)`,
 }
+
+// 1: first release. 2: open/closed status on entries. 3: text embedders
+// named by model and host. 4: media embedders named the same way. 5: typed
+// links (relates, supersedes, closes). 6: vectors in their own table.
+// 7: air-gapped text-only schema (drop assets, entry_assets, chunks, entries_fts;
+// vectors keyed directly by entry_id).
+const schemaVersion = 7
 
 type Store struct {
 	db  *sql.DB
@@ -122,7 +92,7 @@ func journalHome() string {
 
 func Open(project string) (*Store, error) {
 	dir := filepath.Join(journalHome(), project)
-	if err := os.MkdirAll(filepath.Join(dir, "assets"), 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "journal.db")+dsnParams)
@@ -171,9 +141,7 @@ func Open(project string) (*Store, error) {
 		return s, nil // another process upgraded it while this one waited
 	}
 	if v > 0 {
-		// Bring an existing journal up to date before creating anything new.
 		for _, c := range []struct{ table, col, def string }{
-			{"chunks", "embedder", "TEXT NOT NULL DEFAULT ''"},
 			{"entries", "status", "TEXT NOT NULL DEFAULT ''"},
 			{"entries", "closed_at", "TEXT NOT NULL DEFAULT ''"},
 			{"entries", "closed_by", "TEXT NOT NULL DEFAULT ''"},
@@ -183,46 +151,57 @@ func Open(project string) (*Store, error) {
 				return nil, fmt.Errorf("upgrade: %w", err)
 			}
 		}
+		if v < 5 {
+			// Before 5, links had no type. A close note's link to what it closed
+			// is known from closed_by; every other link stays relates.
+			if _, err := tx.Exec(`UPDATE links SET type = 'closes'
+				WHERE EXISTS (SELECT 1 FROM entries e WHERE e.id = links.dst AND e.closed_by = links.src)`); err != nil {
+				return nil, fmt.Errorf("upgrade: %w", err)
+			}
+		}
+		if v < 7 {
+			if _, err := tx.Exec(`CREATE TABLE vectors_v7 (
+				entry_id TEXT NOT NULL REFERENCES entries(id),
+				embedder TEXT NOT NULL,
+				vec BLOB NOT NULL,
+				PRIMARY KEY (entry_id, embedder)
+			)`); err != nil {
+				return nil, fmt.Errorf("upgrade: %w", err)
+			}
+			if v == 6 {
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO vectors_v7 (entry_id, embedder, vec)
+					SELECT c.entry_id, v.embedder, v.vec
+					FROM vectors v JOIN chunks c ON c.id = v.chunk_id
+					WHERE c.modality = 'text'`); err != nil {
+					return nil, fmt.Errorf("upgrade: %w", err)
+				}
+			} else {
+				if err := addColumn(tx, "chunks", "embedder", "TEXT NOT NULL DEFAULT ''"); err != nil {
+					return nil, fmt.Errorf("upgrade: %w", err)
+				}
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO vectors_v7 (entry_id, embedder, vec)
+					SELECT entry_id, embedder, vec FROM chunks
+					WHERE modality = 'text' AND vec IS NOT NULL`); err != nil {
+					return nil, fmt.Errorf("upgrade: %w", err)
+				}
+			}
+			for _, q := range []string{
+				`DROP TABLE IF EXISTS entry_assets`,
+				`DROP TABLE IF EXISTS assets`,
+				`DROP TABLE IF EXISTS entries_fts`,
+				`DROP TABLE IF EXISTS vectors`,
+				`DROP TABLE IF EXISTS chunks`,
+				`ALTER TABLE vectors_v7 RENAME TO vectors`,
+			} {
+				if _, err := tx.Exec(q); err != nil {
+					return nil, fmt.Errorf("upgrade: %w", err)
+				}
+			}
+		}
 	}
 	for _, q := range schema {
 		if _, err := tx.Exec(q); err != nil {
 			return nil, fmt.Errorf("schema: %w", err)
-		}
-	}
-	if v > 0 && v < 3 {
-		// Before 3, Ollama's native API at OLLAMA_HOST made every text vector.
-		// Its /v1 API gives the same vectors (cosine 1.0 on a 6,700-token
-		// text), so they keep working under the new name.
-		if _, err := tx.Exec(`UPDATE chunks SET embedder = ? WHERE embedder = ?`,
-			embedderID(ollamaURL(), ollamaModel), "ollama/"+ollamaModel+"/768"); err != nil {
-			return nil, fmt.Errorf("upgrade: %w", err)
-		}
-	}
-	if v > 0 && v < 4 {
-		// Before 4, media vectors were always Workers AI's EmbeddingGemma 2,
-		// named by a constant. Now they are named like text embedders.
-		if _, err := tx.Exec(`UPDATE chunks SET embedder = 'cloudflare/@cf/google/embeddinggemma-2'
-			WHERE embedder = 'workers-ai/embeddinggemma-2/768'`); err != nil {
-			return nil, fmt.Errorf("upgrade: %w", err)
-		}
-	}
-	if v > 0 && v < 5 {
-		// Before 5, links had no type. A close note's link to what it closed
-		// is known from closed_by; every other link stays relates.
-		if _, err := tx.Exec(`UPDATE links SET type = 'closes'
-			WHERE EXISTS (SELECT 1 FROM entries e WHERE e.id = links.dst AND e.closed_by = links.src)`); err != nil {
-			return nil, fmt.Errorf("upgrade: %w", err)
-		}
-	}
-	if v > 0 && v < 6 {
-		// Before 6, a piece's one vector and its embedder sat on its row.
-		for _, q := range []string{
-			`INSERT OR IGNORE INTO vectors (chunk_id, embedder, vec) SELECT id, embedder, vec FROM chunks WHERE vec IS NOT NULL`,
-			`ALTER TABLE chunks DROP COLUMN vec`, `ALTER TABLE chunks DROP COLUMN embedder`,
-		} {
-			if _, err := tx.Exec(q); err != nil {
-				return nil, fmt.Errorf("upgrade: %w", err)
-			}
 		}
 	}
 	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
@@ -246,12 +225,6 @@ func Open(project string) (*Store, error) {
 	return s, nil
 }
 
-// 1: first release. 2: open/closed status on entries. 3: text embedders
-// named by model and host. 4: media embedders named the same way. 5: typed
-// links (relates, supersedes, closes). 6: vectors in their own table, one
-// per piece and embedder.
-const schemaVersion = 6
-
 func addColumn(tx *sql.Tx, table, col, def string) error {
 	var n int
 	if err := tx.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, table, col).Scan(&n); err != nil || n > 0 {
@@ -261,8 +234,13 @@ func addColumn(tx *sql.Tx, table, col, def string) error {
 	return err
 }
 
-// Delete removes an entry and everything that hangs off it (used to replace
-// a stale summary).
+func escapeLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// Delete removes an entry and everything that hangs off it.
 func (s *Store) Delete(id string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -270,10 +248,10 @@ func (s *Store) Delete(id string) error {
 	}
 	defer tx.Rollback()
 	for _, q := range []string{
-		`DELETE FROM vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE entry_id = ?)`,
-		`DELETE FROM chunks WHERE entry_id = ?`, `DELETE FROM entries_fts WHERE entry_id = ?`,
-		`DELETE FROM tags WHERE entry_id = ?`, `DELETE FROM links WHERE src = ? OR dst = ?`,
-		`DELETE FROM files WHERE entry_id = ?`, `DELETE FROM entry_assets WHERE entry_id = ?`,
+		`DELETE FROM vectors WHERE entry_id = ?`,
+		`DELETE FROM tags WHERE entry_id = ?`,
+		`DELETE FROM links WHERE src = ? OR dst = ?`,
+		`DELETE FROM files WHERE entry_id = ?`,
 		`UPDATE entries SET closed_by = '' WHERE closed_by = ?`,
 		`DELETE FROM entries WHERE id = ?`,
 	} {
@@ -288,69 +266,31 @@ func (s *Store) Delete(id string) error {
 	return tx.Commit()
 }
 
-// Remove deletes entries for good (jrnl rm): the entries, the saved
-// summaries that cite them (and the summaries citing those), which it
-// counts, and the attachment files no other entry uses. Then it rewrites
-// the database, so the text is gone from the file and not only unlisted:
-// the keyword index keeps deleted words until its segments merge, freed
-// pages keep their bytes until a vacuum, and the write-ahead log keeps old
-// pages until it is truncated.
-func (s *Store) Remove(ids []string) (summaries int, err error) {
-	for i := 0; i < len(ids); i++ {
-		citing, err := s.strings(`SELECT id FROM entries WHERE kind = 'summary' AND instr(body, ?) > 0`, shortID(ids[i]))
-		if err != nil {
-			return summaries, err
-		}
-		for _, c := range citing {
-			if !slices.Contains(ids, c) {
-				ids = append(ids, c)
-				summaries++
-			}
-		}
-		if err := s.Delete(ids[i]); err != nil {
-			return summaries, err
+// Remove deletes entries for good (jrnl rm), then rewrites the database and
+// truncates the write-ahead log so the removed text is gone from disk and not
+// only unlisted.
+func (s *Store) Remove(ids []string) error {
+	for _, id := range ids {
+		if err := s.Delete(id); err != nil {
+			return err
 		}
 	}
-	rows, err := s.db.Query(`DELETE FROM assets WHERE hash NOT IN (SELECT hash FROM entry_assets) RETURNING hash, ext`)
-	if err != nil {
-		return summaries, err
-	}
-	var files []string
-	for rows.Next() {
-		var hash, ext string
-		if err := rows.Scan(&hash, &ext); err != nil {
-			rows.Close()
-			return summaries, err
-		}
-		files = append(files, s.assetPath(hash, ext))
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return summaries, err
-	}
-	for _, f := range files {
-		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return summaries, err
-		}
-	}
-	for _, q := range []string{`INSERT INTO entries_fts(entries_fts) VALUES('optimize')`, `VACUUM`} {
-		if _, err := s.db.Exec(q); err != nil {
-			return summaries, fmt.Errorf("removed, but the database was not rewritten (%s): %w", q, err)
-		}
+	if _, err := s.db.Exec(`VACUUM`); err != nil {
+		return fmt.Errorf("removed, but the database was not rewritten (VACUUM): %w", err)
 	}
 	// A checkpoint that another process's read holds up says so in its
 	// answer, not as an error; the old pages would then stay in the log.
 	var busy, logged, done int
 	for range 50 {
 		if err := s.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logged, &done); err != nil {
-			return summaries, fmt.Errorf("removed, but the write-ahead log was not emptied: %w", err)
+			return fmt.Errorf("removed, but the write-ahead log was not emptied: %w", err)
 		}
 		if busy == 0 {
-			return summaries, nil
+			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return summaries, errors.New("removed, but another process kept the write-ahead log busy for 5 s, so the text may still be in journal.db-wal; run `jrnl rm` on it again")
+	return errors.New("removed, but another process kept the write-ahead log busy for 5 s, so the text may still be in journal.db-wal; run `jrnl rm` on it again")
 }
 
 // SetStatus opens, closes or reopens entries. closedBy is the entry holding
@@ -373,41 +313,6 @@ func (s *Store) SetStatus(ids []string, status, closedBy string) error {
 	}
 	return tx.Commit()
 }
-
-// Common media types, in case the system MIME table lacks them.
-var mediaTypes = map[string]string{
-	".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
-	".gif": "image/gif", ".heic": "image/heic", ".avif": "image/avif",
-	".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm", ".m4v": "video/mp4",
-	".wav": "audio/wav", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".flac": "audio/flac",
-}
-
-func mimeType(ext string) string {
-	mt := mediaTypes[ext]
-	if mt == "" {
-		mt = mime.TypeByExtension(ext)
-	}
-	if i := strings.IndexByte(mt, ';'); i >= 0 {
-		mt = mt[:i]
-	}
-	if mt == "" {
-		return "application/octet-stream"
-	}
-	return mt
-}
-
-func escapeLike(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
-}
-
-func shortID(id string) string {
-	if len(id) > shortIDLen {
-		return id[:shortIDLen]
-	}
-	return id
-}
-
-func (s *Store) Close() error { return s.db.Close() }
 
 // Link sets the link from src to dst, replacing its type if it has one.
 func (s *Store) Link(src, dst, typ string) error {
@@ -438,69 +343,9 @@ type Entry struct {
 	// replace it. Links and LinkedFrom hold the other types.
 	Supersedes, SupersededBy []string
 	Closes                   []string // written only: a close note's entries
-	Assets                   []Asset
 }
 
-type Asset struct {
-	Hash, Ext, Mime, Name, Caption, Path string
-	Description                          string // generated caption/transcript
-	Bytes                                int64
-}
-
-func (a Asset) Modality() string {
-	switch {
-	case strings.HasPrefix(a.Mime, "image/"):
-		return "image"
-	case strings.HasPrefix(a.Mime, "video/"):
-		return "video"
-	case strings.HasPrefix(a.Mime, "audio/"):
-		return "audio"
-	}
-	return ""
-}
-
-func (s *Store) assetPath(hash, ext string) string {
-	return filepath.Join(s.dir, "assets", hash+ext)
-}
-
-// Ingest copies a file into the asset store, named by its SHA-256. The copy
-// goes to a temp file first and is renamed into place, so parallel ingests of
-// the same file never see a half-written asset.
-func (s *Store) Ingest(src, caption string) (Asset, error) {
-	in, err := os.Open(src)
-	if err != nil {
-		return Asset{}, err
-	}
-	defer in.Close()
-	tmp, err := os.CreateTemp(filepath.Join(s.dir, "assets"), ".ingest-*")
-	if err != nil {
-		return Asset{}, err
-	}
-	defer os.Remove(tmp.Name())
-	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(tmp, h), in)
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return Asset{}, err
-	}
-	ext := strings.ToLower(filepath.Ext(src))
-	a := Asset{Hash: hex.EncodeToString(h.Sum(nil)), Ext: ext, Mime: mimeType(ext), Name: filepath.Base(src), Caption: caption, Bytes: n}
-	a.Path = s.assetPath(a.Hash, a.Ext)
-	if err := os.Rename(tmp.Name(), a.Path); err != nil {
-		return Asset{}, err
-	}
-	return a, nil
-}
-
-type Chunk struct {
-	Hash, Modality string
-	Vec            []float32 // nil = pending
-	Err            string    // set = can never embed; reindex skips it
-}
-
-func (s *Store) Insert(e Entry, chunks []Chunk) error {
+func (s *Store) Insert(e Entry) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -528,117 +373,7 @@ func (s *Store) Insert(e Entry, chunks []Chunk) error {
 			return err
 		}
 	}
-	for _, a := range e.Assets {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO assets (hash, ext, mime, bytes) VALUES (?,?,?,?)`, a.Hash, a.Ext, a.Mime, a.Bytes); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO entry_assets VALUES (?,?,?,?)`, e.ID, a.Hash, a.Name, a.Caption); err != nil {
-			return err
-		}
-	}
-	for _, c := range chunks {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO chunks (entry_id, hash, modality) VALUES (?,?,?)`,
-			e.ID, c.Hash, c.Modality); err != nil {
-			return err
-		}
-	}
-	if err := ensureCaptionChunks(tx, e.ID); err != nil {
-		return err
-	}
 	return tx.Commit()
-}
-
-type execer interface {
-	Exec(string, ...any) (sql.Result, error)
-}
-
-// ensureCaptionChunks gives every described attachment of the entry (or of
-// all entries, for "") a caption chunk to embed, and rebuilds the entry's
-// keyword index so descriptions are searchable by keyword too. Idempotent, so
-// parallel sessions describing the same file can both run it.
-func ensureCaptionChunks(tx execer, entryID string) error {
-	scope, args := "", []any{}
-	if entryID != "" {
-		scope, args = " AND ea.entry_id = ?", []any{entryID}
-	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO chunks (entry_id, hash, modality)
-		SELECT ea.entry_id, ea.hash, 'caption' FROM entry_assets ea JOIN assets a ON a.hash = ea.hash
-		WHERE a.description IS NOT NULL`+scope, args...); err != nil {
-		return err
-	}
-	ftsScope := ""
-	if entryID != "" {
-		ftsScope = " WHERE e.id = ?"
-	}
-	if _, err := tx.Exec(`DELETE FROM entries_fts`+strings.Replace(ftsScope, "e.id", "entry_id", 1), args...); err != nil {
-		return err
-	}
-	_, err := tx.Exec(`INSERT INTO entries_fts (entry_id, title, body, tags, captions)
-		SELECT e.id, e.title, e.body,
-			COALESCE((SELECT group_concat(tag, ' ') FROM tags WHERE entry_id = e.id), ''),
-			COALESCE((SELECT group_concat(ea.name || ' ' || ea.caption || ' ' || COALESCE(a.description, ''), ' ')
-				FROM entry_assets ea JOIN assets a ON a.hash = ea.hash WHERE ea.entry_id = e.id), '')
-		FROM entries e`+ftsScope, args...)
-	return err
-}
-
-// ToDescribe lists media attachments of the entry (or all entries, for "")
-// that have no description yet and have not failed for good.
-func (s *Store) ToDescribe(entryID string) ([]Asset, error) {
-	q := `SELECT DISTINCT a.hash, a.ext, a.mime, ea.name FROM assets a JOIN entry_assets ea ON ea.hash = a.hash
-		WHERE a.description IS NULL AND a.describe_error = ''
-		AND (a.mime LIKE 'image/%' OR a.mime LIKE 'video/%' OR a.mime LIKE 'audio/%')`
-	args := []any{}
-	if entryID != "" {
-		q, args = q+` AND ea.entry_id = ?`, append(args, entryID)
-	}
-	rows, err := s.db.Query(q+` GROUP BY a.hash`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Asset
-	for rows.Next() {
-		var a Asset
-		if err := rows.Scan(&a.Hash, &a.Ext, &a.Mime, &a.Name); err != nil {
-			return nil, err
-		}
-		a.Path = s.assetPath(a.Hash, a.Ext)
-		out = append(out, a)
-	}
-	return out, rows.Err()
-}
-
-// SetDescription stores a description and queues caption chunks for every
-// entry that uses the file.
-func (s *Store) SetDescription(hash, desc string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE assets SET description = ? WHERE hash = ?`, desc, hash); err != nil {
-		return err
-	}
-	rows, err := tx.Query(`SELECT entry_id FROM entry_assets WHERE hash = ?`, hash)
-	if err != nil {
-		return err
-	}
-	ids, err := scanIDs(rows)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		if err := ensureCaptionChunks(tx, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func (s *Store) SetDescribeError(hash, msg string) error {
-	_, err := s.db.Exec(`UPDATE assets SET describe_error = ? WHERE hash = ?`, msg, hash)
-	return err
 }
 
 // Resolve accepts a full ID or a unique prefix.
@@ -683,21 +418,7 @@ func (s *Store) Get(id string) (Entry, error) {
 			return e, err
 		}
 	}
-	rows, err := s.db.Query(`SELECT a.hash, a.ext, a.mime, a.bytes, ea.name, ea.caption, COALESCE(a.description, '')
-		FROM entry_assets ea JOIN assets a ON a.hash = ea.hash WHERE ea.entry_id = ?`, id)
-	if err != nil {
-		return e, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var a Asset
-		if err := rows.Scan(&a.Hash, &a.Ext, &a.Mime, &a.Bytes, &a.Name, &a.Caption, &a.Description); err != nil {
-			return e, err
-		}
-		a.Path = s.assetPath(a.Hash, a.Ext)
-		e.Assets = append(e.Assets, a)
-	}
-	return e, rows.Err()
+	return e, nil
 }
 
 func (s *Store) strings(q string, args ...any) ([]string, error) {
@@ -939,8 +660,6 @@ func (s *Store) List(f Filter, limit int, oldest bool) ([]Entry, error) {
 	for _, id := range ids {
 		e, err := s.Get(id)
 		if errors.Is(err, sql.ErrNoRows) {
-			// Deleted since the query, by another session or a summary
-			// being replaced; seen 1 run in 6 in the day-summary test.
 			continue
 		}
 		if err != nil {
@@ -964,80 +683,43 @@ func scanIDs(rows *sql.Rows) ([]string, error) {
 	return ids, rows.Err()
 }
 
-type pending struct {
-	chunkID  int64
-	modality string
-	label    string // for messages: "entry text", a file name, or "<file> description"
-	in       Input
+type pendingEntry struct {
+	id, title, body string
 }
 
-// staleChunks matches chunks with no vector from the current embedders.
-// Media chunks count only when a media embedder is set up (mediaEmb != "").
-const staleChunks = `c.error = '' AND (
-	(c.modality IN ('text', 'caption')
-		AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.chunk_id = c.id AND v.embedder = ?))
-	OR (? != '' AND c.modality NOT IN ('text', 'caption')
-		AND NOT EXISTS (SELECT 1 FROM vectors v WHERE v.chunk_id = c.id AND v.embedder = ?)))`
-
-// Pending returns chunks of the entry (or all entries, for "") that need a
-// vector (staleChunks): after a switch of embedding model, reindex brings
-// every entry back into search by meaning.
-func (s *Store) Pending(entryID, textEmb, mediaEmb string) ([]pending, error) {
-	q := `SELECT c.id, c.modality, c.hash, e.title, e.body, COALESCE(a.ext, ''), COALESCE(a.mime, ''),
-			COALESCE(ea.name, ''), COALESCE(ea.caption, ''), COALESCE(a.description, '')
-		FROM chunks c JOIN entries e ON e.id = c.entry_id
-		LEFT JOIN assets a ON a.hash = c.hash AND c.hash != ''
-		LEFT JOIN entry_assets ea ON ea.entry_id = c.entry_id AND ea.hash = c.hash
-		WHERE ` + staleChunks
-	args := []any{textEmb, mediaEmb, mediaEmb}
+// Pending returns entries (or the single entryID) with no vector from embedder.
+func (s *Store) Pending(entryID, embedder string) ([]pendingEntry, error) {
+	q := `SELECT e.id, e.title, e.body FROM entries e
+		WHERE NOT EXISTS (SELECT 1 FROM vectors v WHERE v.entry_id = e.id AND v.embedder = ?)`
+	args := []any{embedder}
 	if entryID != "" {
-		q, args = q+` AND c.entry_id = ?`, append(args, entryID)
+		q, args = q+` AND e.id = ?`, append(args, entryID)
 	}
-	rows, err := s.db.Query(q+` ORDER BY c.id`, args...)
+	rows, err := s.db.Query(q+` ORDER BY e.rowid`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []pending
+	var out []pendingEntry
 	for rows.Next() {
-		var p pending
-		var hash, title, body, ext, mt, name, caption, desc string
-		if err := rows.Scan(&p.chunkID, &p.modality, &hash, &title, &body, &ext, &mt, &name, &caption, &desc); err != nil {
+		var p pendingEntry
+		if err := rows.Scan(&p.id, &p.title, &p.body); err != nil {
 			return nil, err
-		}
-		switch p.modality {
-		case "text":
-			p.in, p.label = Input{Title: title, Text: body}, "entry text"
-		case "caption":
-			p.in, p.label = captionInput(name, caption, desc), name+" description"
-		default:
-			p.in, p.label = Input{File: s.assetPath(hash, ext), Mime: mt}, name
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
 
-// HasTextVectors reports whether any text here has ever been embedded.
-func (s *Store) HasTextVectors() bool {
+// Waiting counts entries with no vector from embedder yet.
+func (s *Store) Waiting(embedder string) (int, error) {
 	var n int
-	s.db.QueryRow(`SELECT COUNT(*) FROM (SELECT 1 FROM vectors v JOIN chunks c ON c.id = v.chunk_id
-		WHERE c.modality IN ('text', 'caption') LIMIT 1)`).Scan(&n)
-	return n > 0
-}
-
-// Waiting counts attachments not yet described and chunks Pending would
-// return, leaving out the ones that can never be done.
-func (s *Store) Waiting(textEmb, mediaEmb string) (int, error) {
-	var n int
-	err := s.db.QueryRow(`SELECT
-		(SELECT COUNT(*) FROM chunks c WHERE `+staleChunks+`) +
-		(SELECT COUNT(*) FROM assets WHERE description IS NULL AND describe_error = '')`, textEmb, mediaEmb, mediaEmb).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM entries e
+		WHERE NOT EXISTS (SELECT 1 FROM vectors v WHERE v.entry_id = e.id AND v.embedder = ?)`, embedder).Scan(&n)
 	return n, err
 }
 
-// Unused counts the vectors of each embedder other than keep (the ones the
-// settings name now): left by a model no longer used, or one tried once.
+// Unused counts vectors from embedders other than keep (older model revisions).
 func (s *Store) Unused(keep ...string) ([]Count, error) {
 	rows, err := s.db.Query(`SELECT embedder, count(*) FROM vectors GROUP BY embedder ORDER BY embedder`)
 	if err != nil {
@@ -1057,9 +739,7 @@ func (s *Store) Unused(keep ...string) ([]Count, error) {
 	return out, rows.Err()
 }
 
-// Prune deletes the vectors Unused counts. Nothing does this by itself:
-// an embedder that still runs somewhere (a jrnl serve started under other
-// settings) would embed the journal again.
+// Prune deletes the vectors Unused counts.
 func (s *Store) Prune(keep ...string) error {
 	unused, err := s.Unused(keep...)
 	if err != nil {
@@ -1073,20 +753,9 @@ func (s *Store) Prune(keep ...string) error {
 	return nil
 }
 
-// captionInput is how an attachment's description is embedded, both when it
-// is stored and when search --like looks for one like it.
-func captionInput(name, caption, desc string) Input {
-	return Input{Title: name, Text: strings.TrimSpace(caption + "\n" + desc)}
-}
-
-func (s *Store) SetVec(chunkID int64, v []float32, embedder string) error {
-	_, err := s.db.Exec(`INSERT INTO vectors (chunk_id, embedder, vec) VALUES (?,?,?)
-		ON CONFLICT (chunk_id, embedder) DO UPDATE SET vec = excluded.vec`, chunkID, embedder, encodeVec(v))
-	return err
-}
-
-func (s *Store) SetError(chunkID int64, msg string) error {
-	_, err := s.db.Exec(`UPDATE chunks SET error = ? WHERE id = ?`, msg, chunkID)
+func (s *Store) SetVec(entryID string, v []float32, embedder string) error {
+	_, err := s.db.Exec(`INSERT INTO vectors (entry_id, embedder, vec) VALUES (?,?,?)
+		ON CONFLICT (entry_id, embedder) DO UPDATE SET vec = excluded.vec`, entryID, embedder, encodeVec(v))
 	return err
 }
 

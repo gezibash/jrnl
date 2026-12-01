@@ -44,7 +44,7 @@ func benchText(r *rand.Rand, n int) string {
 // benchServer builds the journal once per run, under a temporary home.
 func benchServer(b *testing.B) *server {
 	b.Helper()
-	ai := localTestAI(b)
+	needLocalModel(b)
 	benchOnce.Do(func() {
 		// Kept between runs: embedding 20,000 entries takes minutes.
 		home := filepath.Join(os.TempDir(), "jrnl-bench-"+localID[len(localModel)+7:])
@@ -57,7 +57,7 @@ func benchServer(b *testing.B) *server {
 		}
 		defer s.Close()
 		if statErr == nil {
-			benchSrv = newServer(ai)
+			benchSrv = newServer()
 			return
 		}
 		r := rand.New(rand.NewPCG(1, 2))
@@ -66,16 +66,16 @@ func benchServer(b *testing.B) *server {
 			title := benchText(r, 8)
 			e := Entry{ID: newID(), TS: ts.Add(time.Duration(i) * time.Minute).Format(time.RFC3339), Project: "bench",
 				Kind: "note", Title: title, Body: title + "\n\n" + benchText(r, 40+r.IntN(80))}
-			if err := s.Insert(e, []Chunk{{Modality: "text"}}); err != nil {
+			if err := s.Insert(e); err != nil {
 				benchErr = err
 				return
 			}
 		}
-		if _, err := process(s, ai, "", true); err != nil {
+		if _, _, _, err := embedPending(s, "", true, false, true); err != nil {
 			benchErr = err
 			return
 		}
-		benchSrv = newServer(ai)
+		benchSrv = newServer()
 	})
 	if benchErr != nil {
 		b.Fatal(benchErr)
@@ -107,9 +107,9 @@ func BenchmarkServeSearch(b *testing.B) {
 }
 
 func BenchmarkEncodeQuery(b *testing.B) {
-	sv := benchServer(b)
+	benchServer(b)
 	for i := 0; b.Loop(); i++ {
-		sv.ai.Embed([]Input{{Text: benchQueries[i%len(benchQueries)], Query: true}})
+		local.embed([]string{formatQuery(benchQueries[i%len(benchQueries)])}, false)
 	}
 }
 
@@ -121,7 +121,7 @@ func BenchmarkRank(b *testing.B) {
 	}
 	vecs := make([][]float32, len(benchQueries))
 	for i, q := range benchQueries {
-		v, err := sv.ai.Embed([]Input{{Text: q, Query: true}})
+		v, err := local.embed([]string{formatQuery(q)}, false)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -140,7 +140,7 @@ func BenchmarkIndexBuild(b *testing.B) {
 		b.Fatal(err)
 	}
 	for b.Loop() {
-		if _, err := buildMemIndex(p.s, sv.ai.embedID); err != nil {
+		if _, err := buildMemIndex(p.s, sv.embedder); err != nil {
 			b.Fatal(err)
 		}
 	}

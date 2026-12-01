@@ -3,7 +3,6 @@ module github.com/gezibash/jrnl
 go 1.27.1
 
 require (
-	github.com/BurntSushi/toml v1.6.0
 	github.com/knights-analytics/hugot v0.8.6
 	modernc.org/sqlite v1.62.0
 )

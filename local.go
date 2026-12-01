@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -47,6 +49,7 @@ const (
 	// reaches 667.
 	localMaxTokens = 510
 	localSize      = "128 MB"
+	maxDocChars    = 24000
 )
 
 // localID names the vectors this embedder makes. Anything that changes them
@@ -60,6 +63,22 @@ var localID = localModel + "@local:" + localRev[:7] + ":cls"
 var localFiles = [][3]string{
 	{"model.onnx", "onnx/model.onnx", "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35"},
 	{"tokenizer.json", "tokenizer.json", "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"},
+}
+
+func formatDoc(title, text string) string {
+	t := title + "\n\n" + text
+	if len(t) > maxDocChars {
+		t = strings.ToValidUTF8(t[:maxDocChars], "")
+	}
+	return t
+}
+
+func formatQuery(q string) string {
+	t := localQueryPrefix + q
+	if len(t) > maxDocChars {
+		t = strings.ToValidUTF8(t[:maxDocChars], "")
+	}
+	return t
 }
 
 func localDir() string {
@@ -84,7 +103,7 @@ func modelsURL() string {
 // errNoModel: the model is not downloaded, and this command does not
 // download it (add and search must not wait minutes for 128 MB). jrnl serve
 // downloads it and embeds what waited.
-var errNoModel = notSetUp{errors.New("the embedding model is not downloaded yet (`jrnl reindex` downloads it, " + localSize + ", once)")}
+var errNoModel = errors.New("the embedding model is not downloaded yet (`jrnl reindex` downloads it, " + localSize + ", once)")
 
 // localDownloaded reports whether every model file is in place.
 func localDownloaded() bool {
@@ -130,8 +149,6 @@ func (l *localEmbedder) load(download bool) (*pipelines.FeatureExtractionPipelin
 			OnnxFilename: "model.onnx"})
 	}
 	if err != nil {
-		// Not permanent: the entries wait for reindex instead of being
-		// marked as text that can never be embedded.
 		l.err = fmt.Errorf("load %s from %s: %w", localModel, localDir(), err)
 	}
 	return l.p, l.err
@@ -162,6 +179,54 @@ func (l *localEmbedder) embed(texts []string, download bool) ([][]float32, error
 		}
 	}
 	return out, nil
+}
+
+// embedTexts embeds formatted texts through a running jrnl serve when
+// available, or in-process otherwise. It starts jrnl serve only when the
+// model is already on disk, so add and search never trigger network calls.
+func embedTexts(texts []string, serving, download bool) ([][]float32, error) {
+	if !serving {
+		if vecs, ok := serverEmbed(texts); ok {
+			return vecs, nil
+		}
+		if localDownloaded() {
+			defer startServer()
+		}
+	}
+	return local.embed(texts, download)
+}
+
+// embedPending embeds entries still missing a vector from localID.
+// entryID "" means every entry (reindex). quiet holds back warnings when the
+// model has not been downloaded yet.
+func embedPending(s *Store, entryID string, serving, download, quiet bool) (embedded, waiting int, lastErr, err error) {
+	ps, err := s.Pending(entryID, localID)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	for start := 0; start < len(ps); start += 16 {
+		batch := ps[start:min(start+16, len(ps))]
+		texts := make([]string, len(batch))
+		for i, p := range batch {
+			texts[i] = formatDoc(p.title, p.body)
+		}
+		vecs, embErr := embedTexts(texts, serving, download)
+		if embErr != nil {
+			waiting += len(ps) - start
+			lastErr = embErr
+			if !(quiet && errors.Is(embErr, errNoModel)) {
+				fmt.Fprintf(os.Stderr, "jrnl: saved without embedding (run `jrnl reindex` later): %v\n", embErr)
+			}
+			return embedded, waiting, lastErr, nil
+		}
+		for i, p := range batch {
+			if err := s.SetVec(p.id, vecs[i], localID); err != nil {
+				return embedded, waiting, lastErr, err
+			}
+			embedded++
+		}
+	}
+	return embedded, waiting, lastErr, nil
 }
 
 // reset closes the model, so the next call loads it again (about 80 ms).
@@ -277,4 +342,30 @@ func fitTokens(p *pipelines.FeatureExtractionPipeline, texts []string) []string 
 		return texts
 	}
 	return out
+}
+
+func normalize(v []float32) []float32 {
+	var sum float64
+	for _, f := range v {
+		sum += float64(f) * float64(f)
+	}
+	if sum == 0 {
+		return v
+	}
+	n := float32(1 / math.Sqrt(sum))
+	for i := range v {
+		v[i] *= n
+	}
+	return v
+}
+
+func dot(a, b []float32) float32 {
+	var s float32
+	for i := range a {
+		if i >= len(b) {
+			break
+		}
+		s += a[i] * b[i]
+	}
+	return s
 }

@@ -15,9 +15,8 @@ package main
 // want lists the entries that answer q, picked by reading and never from
 // search output; a question without want is unrelated, and nothing should
 // be shown for it. at (RFC 3339) is when a real prompt was typed: entries
-// written later, often because of it, are left out of its search. Journals keep growing, so a question can gain an
-// answer: the output gives each journal's entry count, to quote beside any
-// figure. It needs the built-in embedding model, and skips without it.
+// written later, often because of it, are left out of its search. It needs
+// the built-in embedding model, and skips without it.
 
 import (
 	"database/sql"
@@ -56,7 +55,7 @@ func TestEval(t *testing.T) {
 	if err := json.Unmarshal(b, &sets); err != nil {
 		t.Fatalf("%s: %v", path, err)
 	}
-	ai := localTestAI(t)
+	needLocalModel(t)
 	for _, set := range sets {
 		// A copy is measured, never the journal itself: opening one with
 		// this code upgrades its schema, and an installed jrnl that is
@@ -85,19 +84,13 @@ func TestEval(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		idx, err := buildMemIndex(s, ai.embedID)
+		idx, err := buildMemIndex(s, localID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		g := gateFor(ai.embedModel)
-		// first, top5: the wanted entry's place in the ranking, ungated
-		// (jrnl search before reranking). shown: through the gate, as
-		// jrnl serve and search --fast answer. leaks: negatives shown a hit.
-		// vectors: the wanted entry is the closest by meaning alone.
-		// entries, wanted: all entries shown, and those of them wanted.
 		var pos, neg, first, top5, shown, leaks, vectors, entries, wanted int
 		for _, e := range set.Questions {
-			v, err := ai.Embed([]Input{{Text: e.Q, Query: true}})
+			v, err := local.embed([]string{formatQuery(e.Q)}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -111,7 +104,7 @@ func TestEval(t *testing.T) {
 				}
 			}
 			cands := idx.rank(e.Q, v[0], only, "")
-			kept := gateCut(slices.Clone(cands), true, g, 5)
+			kept := gateCut(slices.Clone(cands), true, localGate, 5)
 			entries += len(kept)
 			for _, k := range kept {
 				if slices.Contains(e.Want, k.id) {
@@ -127,7 +120,7 @@ func TestEval(t *testing.T) {
 				continue
 			}
 			pos++
-			sims, _ := idx.similarities(v[0])
+			sims := idx.similarities(v[0])
 			for i := range sims {
 				if only != nil && !only[idx.ids[i]] {
 					sims[i] = 0

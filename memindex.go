@@ -11,11 +11,8 @@ import (
 	"unicode"
 )
 
-// memIndex is everything jrnl serve searches, in memory, the way Typesense
-// keeps its index: an inverted index of each entry's words for BM25, and the
-// vectors stored for its text and attachment captions. SQLite's FTS5 took
-// 20 ms to score a common query over 20,000 entries (42 ms with snippets);
-// this takes about 1 ms.
+// memIndex is everything jrnl searches, in memory: an inverted index of each
+// entry's words for BM25, and the int8-quantized vectors stored for its text.
 type memIndex struct {
 	ids      []string
 	docByID  map[string]int32
@@ -24,20 +21,18 @@ type memIndex struct {
 	docLen   []int32
 	norm     []float32 // BM25's length factor per entry: k1*(1-b+b*len/avg)
 	totalLen int64
-	maxRowid int64 // the keyword table's last row, to add new entries alone
+	maxRowid int64 // entries' last rowid, to add new entries alone
 	textLen  int64 // characters indexed, as SQL length() counts them
 
-	// Vectors made by embedder, several per entry (its text, each caption):
-	// row i belongs to entry vecDoc[i] and is vecs[i*dim:(i+1)*dim] times
-	// scale[i]. int8 keeps a quarter of float32's memory; cosine moves < 0.01.
-	embedder    string
-	dim         int
-	vecs        []int8
-	scale       []float32
-	vecDoc      []int32
-	vecHash     []string // the attachment a caption's vector describes; "" for the entry's text
-	has         []bool   // entry has a vector; one without waits for backfill
-	loadedChunk map[int64]bool
+	// Vectors made by embedder, at most one per entry: row i belongs to
+	// entry vecDoc[i] and is vecs[i*dim:(i+1)*dim] times scale[i]. int8
+	// keeps a quarter of float32's memory; cosine moves < 0.01.
+	embedder string
+	dim      int
+	vecs     []int8
+	scale    []float32
+	vecDoc   []int32
+	has      []bool // entry has a vector; one without waits for backfill
 }
 
 const bm25k1, bm25b = 1.2, 0.75
@@ -51,37 +46,36 @@ type posting struct {
 	tf  int32
 }
 
-// buildMemIndex indexes every entry's searchable text, what the keyword
-// table holds (title, body, tags, attachment descriptions), and loads the
-// vectors embedder stored for them.
+// buildMemIndex indexes every entry's searchable text (title, body, tags)
+// and loads the vectors embedder stored for them.
 func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
 	m := &memIndex{
-		docByID:     map[string]int32{},
-		postings:    map[string][]posting{},
-		embedder:    embedder,
-		loadedChunk: map[int64]bool{},
+		docByID:  map[string]int32{},
+		postings: map[string][]posting{},
+		embedder: embedder,
 	}
 	return m, m.addSince(s)
 }
 
-// addSince adds the keyword rows written after the last one indexed.
+// addSince adds the entry rows written after the last one indexed.
 func (m *memIndex) addSince(s *Store) error {
-	rows, err := s.db.Query(`SELECT f.rowid, f.entry_id, f.title, f.body, f.tags, f.captions,
-		length(f.entry_id)+length(f.title)+length(f.body)+length(f.tags)+length(f.captions), e.ts
-		FROM entries_fts f JOIN entries e ON e.id = f.entry_id WHERE f.rowid > ? ORDER BY f.rowid`, m.maxRowid)
+	rows, err := s.db.Query(`SELECT e.rowid, e.id, e.title, e.body,
+		COALESCE((SELECT group_concat(tag, ' ') FROM tags WHERE entry_id = e.id), ''),
+		length(e.id)+length(e.title)+length(e.body), e.ts
+		FROM entries e WHERE e.rowid > ? ORDER BY e.rowid`, m.maxRowid)
 	if err != nil {
 		return err
 	}
 	var ids, texts, tss []string
 	for rows.Next() {
-		var id, title, body, tags, captions, ts string
+		var id, title, body, tags, ts string
 		var n int64
-		if err := rows.Scan(&m.maxRowid, &id, &title, &body, &tags, &captions, &n, &ts); err != nil {
+		if err := rows.Scan(&m.maxRowid, &id, &title, &body, &tags, &n, &ts); err != nil {
 			rows.Close()
 			return err
 		}
 		ids, tss = append(ids, id), append(tss, ts)
-		texts = append(texts, strings.Join([]string{title, body, tags, captions}, "\n"))
+		texts = append(texts, strings.Join([]string{title, body, tags}, "\n"))
 		m.textLen += n
 	}
 	rows.Close()
@@ -113,55 +107,39 @@ func (m *memIndex) addSince(s *Store) error {
 	return m.loadVecs(s)
 }
 
-// loadVecs reads stored vectors not yet loaded into the index. On cold build
-// it loads all chunks in one scan; on incremental updates it diffs chunk IDs
-// first so a new entry or late caption vector only fetches the missing blobs.
+// loadVecs reads stored vectors for entries that have none yet. On a cold
+// build it scans all vectors in one query; on incremental updates it fetches
+// only the missing entry IDs by primary key.
 func (m *memIndex) loadVecs(s *Store) error {
-	if len(m.ids) == 0 {
+	var want []string
+	for doc, ok := range m.has {
+		if !ok {
+			want = append(want, m.ids[doc])
+		}
+	}
+	if len(want) == 0 {
 		return nil
 	}
-	if len(m.loadedChunk) == 0 {
-		rows, err := s.db.Query(`SELECT c.id, c.entry_id, c.hash, v.vec FROM vectors v JOIN chunks c ON c.id = v.chunk_id
-			WHERE v.embedder = ? AND c.modality IN ('text', 'caption') ORDER BY c.id`, m.embedder)
+	if len(want) == len(m.ids) {
+		rows, err := s.db.Query(`SELECT entry_id, vec FROM vectors WHERE embedder = ?`, m.embedder)
 		if err != nil {
 			return err
 		}
 		return m.scanVecs(rows)
 	}
-	rows, err := s.db.Query(`SELECT c.id FROM vectors v JOIN chunks c ON c.id = v.chunk_id
-		WHERE v.embedder = ? AND c.modality IN ('text', 'caption') ORDER BY c.id`, m.embedder)
-	if err != nil {
-		return err
-	}
-	var need []int64
-	for rows.Next() {
-		var cid int64
-		if err := rows.Scan(&cid); err != nil {
-			rows.Close()
-			return err
-		}
-		if !m.loadedChunk[cid] {
-			need = append(need, cid)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for start := 0; start < len(need); start += 500 {
-		batch := need[start:min(start+500, len(need))]
+	for start := 0; start < len(want); start += 500 {
+		batch := want[start:min(start+500, len(want))]
 		marks := strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")
 		args := make([]any, 0, len(batch)+1)
 		args = append(args, m.embedder)
-		for _, cid := range batch {
-			args = append(args, cid)
+		for _, id := range batch {
+			args = append(args, id)
 		}
-		vrows, err := s.db.Query(`SELECT c.id, c.entry_id, c.hash, v.vec FROM vectors v JOIN chunks c ON c.id = v.chunk_id
-			WHERE v.embedder = ? AND c.id IN (`+marks+`) ORDER BY c.id`, args...)
+		rows, err := s.db.Query(`SELECT entry_id, vec FROM vectors WHERE embedder = ? AND entry_id IN (`+marks+`)`, args...)
 		if err != nil {
 			return err
 		}
-		if err := m.scanVecs(vrows); err != nil {
+		if err := m.scanVecs(rows); err != nil {
 			return err
 		}
 	}
@@ -171,14 +149,13 @@ func (m *memIndex) loadVecs(s *Store) error {
 func (m *memIndex) scanVecs(rows *sql.Rows) error {
 	defer rows.Close()
 	for rows.Next() {
-		var cid int64
-		var id, hash string
+		var id string
 		var blob []byte
-		if err := rows.Scan(&cid, &id, &hash, &blob); err != nil {
+		if err := rows.Scan(&id, &blob); err != nil {
 			return err
 		}
 		doc, ok := m.docByID[id]
-		if !ok || m.loadedChunk[cid] {
+		if !ok || m.has[doc] {
 			continue
 		}
 		v := decodeVec(blob)
@@ -190,9 +167,7 @@ func (m *memIndex) scanVecs(rows *sql.Rows) error {
 		}
 		m.vecs, m.scale = appendInt8(m.vecs, m.scale, v)
 		m.vecDoc = append(m.vecDoc, doc)
-		m.vecHash = append(m.vecHash, hash)
 		m.has[doc] = true
-		m.loadedChunk[cid] = true
 	}
 	return rows.Err()
 }
@@ -250,14 +225,14 @@ func parallel(n int, fn func(int)) {
 	wg.Wait()
 }
 
-// current reports whether the index still matches the keyword table, by
+// current reports whether the index still matches the entries table, by
 // row count, total text length and the entry in the last row. SQLite reuses
-// the number of a deleted last row, so new rows alone do not show a delete.
+// the rowid of a deleted last row, so new rows alone do not show a delete.
 func (m *memIndex) current(s *Store) (bool, error) {
 	var rows, maxRowid int64
 	var textLen float64
 	err := s.db.QueryRow(`SELECT count(*), coalesce(max(rowid), 0),
-		total(length(entry_id)+length(title)+length(body)+length(tags)+length(captions)) FROM entries_fts`).Scan(&rows, &maxRowid, &textLen)
+		total(length(id)+length(title)+length(body)) FROM entries`).Scan(&rows, &maxRowid, &textLen)
 	if err != nil {
 		return false, err
 	}
@@ -268,14 +243,14 @@ func (m *memIndex) current(s *Store) (bool, error) {
 		return true, nil
 	}
 	var last string
-	if err := s.db.QueryRow(`SELECT entry_id FROM entries_fts WHERE rowid = ?`, maxRowid).Scan(&last); err != nil {
+	if err := s.db.QueryRow(`SELECT id FROM entries WHERE rowid = ?`, maxRowid).Scan(&last); err != nil {
 		return false, err
 	}
 	return last == m.ids[len(m.ids)-1], nil
 }
 
 // eachTerm calls fn with each indexed term of text: lowercased runs of
-// letters and digits (as FTS5's unicode61 splits them), lightly stemmed.
+// letters and digits, Porter-stemmed.
 func eachTerm(text string, fn func(string)) {
 	start := -1
 	for i, r := range text {
@@ -331,8 +306,7 @@ func queryTerms(q string) []string {
 //
 // order "newest" or "oldest" is for "the latest on X" and "when did X first
 // happen": keyword candidates are then taken in date order, with all terms
-// required if any entry has them all. On the 20,000-entry test, relevance
-// order put the newest of 351 "Redis cluster" entries nowhere in the top 5.
+// required if any entry has them all.
 func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order string) []candidate {
 	byDoc := map[int32]*candidate{}
 	get := func(doc int32) *candidate {
@@ -393,7 +367,7 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 	}
 
 	if qvec != nil && len(m.ids) > 0 && len(qvec) == m.dim {
-		sims, rows := m.similarities(qvec)
+		sims := m.similarities(qvec)
 		for doc := range sims {
 			if !allowed(doc) {
 				sims[doc] = 0
@@ -403,10 +377,6 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 			c := get(doc)
 			c.score += 1.0 / float64(rrfK+rank+1)
 			c.via = append(c.via, "vector")
-			c.match = "text"
-			if h := m.vecHash[rows[doc]]; h != "" {
-				c.match = "caption:" + h
-			}
 			c.sim = sims[doc]
 		}
 	}
@@ -450,13 +420,12 @@ func (m *memIndex) byDate(matched []uint16, terms int, oldest bool) []int32 {
 	return some[:min(len(some), kwCandidates)]
 }
 
-// similarities is each entry's best cosine with q over its vectors, and
-// the row of the vector that gave it. The dot products are split across
-// the cores: 20,000 x 384 is 8 million multiplications.
-func (m *memIndex) similarities(q []float32) ([]float32, []int32) {
-	sims, rows := make([]float32, len(m.ids)), make([]int32, len(m.ids))
+// similarities is each entry's cosine with q. The dot products are split
+// across the cores: 20,000 x 384 is 8 million multiplications.
+func (m *memIndex) similarities(q []float32) []float32 {
+	sims := make([]float32, len(m.ids))
 	if m.dim == 0 {
-		return sims, rows
+		return sims
 	}
 	q8, qs := appendInt8(nil, nil, q)
 	rowSims := make([]float32, len(m.vecDoc))
@@ -465,10 +434,10 @@ func (m *memIndex) similarities(q []float32) ([]float32, []int32) {
 	})
 	for i, doc := range m.vecDoc {
 		if rowSims[i] > sims[doc] {
-			sims[doc], rows[doc] = rowSims[i], int32(i)
+			sims[doc] = rowSims[i]
 		}
 	}
-	return sims, rows
+	return sims
 }
 
 // appendInt8 appends v as int8 with its own scale: the largest component
@@ -549,8 +518,8 @@ func (h *minHeap) Pop() any {
 	return x
 }
 
-// snippet marks the first query term in body, with a few words around it,
-// as FTS5's snippet() does: "…the [token] refresh raced…".
+// snippet marks the first query term in body, with a few words around it:
+// "…the [token] refresh raced…".
 func snippet(body string, terms []string) string {
 	words := strings.Fields(body)
 	want := map[string]bool{}

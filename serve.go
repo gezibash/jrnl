@@ -22,11 +22,11 @@ import (
 	"time"
 )
 
-// jrnl serve answers searches over a Unix socket from memory, the way
-// Typesense does: the model and every entry's vector stay loaded, so a search
-// costs one embedding of the question (about 8 ms), a vector scan and a
-// keyword lookup, not a process start, a git call and a model load.
-// Coding-agent hooks call it on every prompt.
+// jrnl serve answers searches over a Unix socket from memory: the built-in
+// embedding model and every entry's vector stay loaded, so a search costs
+// one embedding of the question (about 8 ms), a vector scan and a keyword
+// lookup, not a process start and a model load. Coding-agent hooks call it
+// on every prompt.
 
 const (
 	serveIdle = 30 * time.Minute // exit after this long without a request
@@ -98,19 +98,10 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	envWait = time.Second
-	// The embedder that wrote the journals' vectors embeds the queries. The
-	// local one is loaded, and downloaded on first use, before the socket
-	// opens; searches meanwhile find no server and do without.
-	ai, err := NewAI()
-	if err != nil {
-		return err
-	}
-	ai.download, ai.serving = true, true
-	if ai.local {
-		if _, err := local.load(true); err != nil {
-			return fmt.Errorf("serve: %w", err)
-		}
+	// Load (and download on first use) the built-in model before the socket
+	// opens; searches meanwhile find no server and run directly.
+	if _, err := local.load(true); err != nil {
+		return fmt.Errorf("serve: %w", err)
 	}
 	os.Remove(sock) // left by a server that was killed
 	l, err := net.Listen("unix", sock)
@@ -121,11 +112,7 @@ func cmdServe(args []string) error {
 	if err := os.Chmod(sock, 0o600); err != nil {
 		return err
 	}
-	sv := newServer(ai)
-	sv.reconfigured = func() bool {
-		now, err := NewAI()
-		return err == nil && now.embedID != ai.embedID
-	}
+	sv := newServer()
 	srv := &http.Server{Handler: sv}
 	go func() {
 		<-sv.quit
@@ -180,40 +167,32 @@ func quitServer(sock, lockPath string) error {
 }
 
 type server struct {
-	ai       *AI
-	mu       sync.Mutex // one search at a time: each Store has one connection
-	projects map[string]*served
-	last     time.Time
-	quit     chan struct{}
-	quitOnce sync.Once
-	mux      *http.ServeMux
-	// reconfigured says the settings now name another embedder than the one
-	// this server started with. It would go on answering with the old one
-	// and embedding new entries for it: the server quits instead, and the
-	// next one starts with the model the settings name.
-	reconfigured func() bool
-	// settingsAt is when a refused client last made this server read its
-	// settings again; it does that at most once in 10 s.
-	settingsAt time.Time
+	embedder      string
+	backfillDelay time.Duration
+	mu            sync.Mutex // one search at a time: each Store has one connection
+	projects      map[string]*served
+	last          time.Time
+	quit          chan struct{}
+	quitOnce      sync.Once
+	mux           *http.ServeMux
 }
 
-// served is one project's journal and its in-memory index, rebuilt when
+// served is one project's journal and its in-memory index, updated when
 // another process has written to the journal.
 type served struct {
-	s       *Store
-	idx     *memIndex
-	version int64
-	used    time.Time
-	// backfilling: the server is embedding this journal's waiting entries.
+	s           *Store
+	idx         *memIndex
+	version     int64
+	used        time.Time
 	backfilling bool
 	retryAt     time.Time // after a failed backfill
 }
 
-func newServer(ai *AI) *server {
-	sv := &server{ai: ai, projects: map[string]*served{}, last: time.Now(), quit: make(chan struct{})}
+func newServer() *server {
+	sv := &server{embedder: localID, backfillDelay: 2 * time.Second, projects: map[string]*served{}, last: time.Now(), quit: make(chan struct{})}
 	sv.mux = http.NewServeMux()
 	sv.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, "jrnl %s %s\n", version, ai.embedID)
+		fmt.Fprintf(w, "jrnl %s %s\n", version, sv.embedder)
 	})
 	sv.mux.HandleFunc("POST /quit", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintln(w, "bye")
@@ -298,13 +277,12 @@ func (sv *server) search(project, q string, limit int, exclude ...string) ([]Hit
 	if err != nil {
 		return nil, err
 	}
-	// Without a query vector (an embeddings API down) it answers by keyword.
 	var qvec []float32
-	if v, err := sv.ai.Embed([]Input{{Text: q, Query: true}}); err == nil {
+	if v, err := local.embed([]string{formatQuery(q)}, false); err == nil {
 		qvec = v[0]
 	}
 	cands := slices.DeleteFunc(p.idx.rank(q, qvec, nil, ""), func(c candidate) bool { return slices.Contains(exclude, c.id) })
-	return p.s.hits(gateCut(cands, qvec != nil, gateFor(sv.ai.embedModel), limit), q)
+	return p.s.hits(gateCut(cands, qvec != nil, localGate, limit), q)
 }
 
 // unload closes the journals last searched before cutoff, skipping any whose
@@ -331,8 +309,6 @@ func (sv *server) project(name string) (*served, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Map the file and keep pages cached: without this every search
-		// re-read the keyword index with pread (46 of 48 ms at 20k entries).
 		for _, pragma := range []string{`PRAGMA mmap_size = 1073741824`, `PRAGMA cache_size = -131072`} {
 			if _, err := s.db.Exec(pragma); err != nil {
 				s.Close()
@@ -348,8 +324,6 @@ func (sv *server) project(name string) (*served, error) {
 		return nil, err
 	}
 	if v != p.version {
-		// New entries are added; anything else (a deleted or re-captioned
-		// entry) leaves a fingerprint that differs, and rebuilds.
 		ok, err := false, error(nil)
 		if p.idx != nil {
 			if err := p.idx.addSince(p.s); err != nil {
@@ -359,14 +333,13 @@ func (sv *server) project(name string) (*served, error) {
 				return nil, err
 			}
 			if ok {
-				// Vectors written since: by jrnl add, or by the backfill.
 				if err := p.idx.loadVecs(p.s); err != nil {
 					return nil, err
 				}
 			}
 		}
 		if !ok {
-			idx, err := buildMemIndex(p.s, sv.ai.embedID)
+			idx, err := buildMemIndex(p.s, sv.embedder)
 			if err != nil {
 				return nil, err
 			}
@@ -382,19 +355,24 @@ func (sv *server) project(name string) (*served, error) {
 }
 
 // backfill embeds and stores the vectors a journal is waiting for, outside
-// the search lock: entries saved by an older jrnl, by another embedder, or
-// before the model was downloaded. Searches meanwhile use what is there.
-// It waits a moment first, so jrnl add stores its own entry's vector.
+// the search lock: entries saved by an older jrnl, or before the model was
+// downloaded. Searches meanwhile use what is there. It waits a moment first,
+// so jrnl add stores its own entry's vector.
 func (sv *server) backfill(p *served) {
-	time.Sleep(backfillDelay)
-	stored := 0
-	var ps []pending
-	var err error
-	if sv.reconfigured != nil && sv.reconfigured() {
-		sv.stop()
-	} else {
-		ps, err = p.s.Pending("", sv.ai.embedID, "")
+	if sv.backfillDelay > 0 {
+		t := time.NewTimer(sv.backfillDelay)
+		select {
+		case <-sv.quit:
+			t.Stop()
+			sv.mu.Lock()
+			p.backfilling = false
+			sv.mu.Unlock()
+			return
+		case <-t.C:
+		}
 	}
+	stored := 0
+	ps, err := p.s.Pending("", sv.embedder)
 	defer func() {
 		sv.mu.Lock()
 		p.backfilling = false
@@ -403,33 +381,27 @@ func (sv *server) backfill(p *served) {
 			// the index would not see what this one stored.
 			p.version = -1
 		}
-		if len(ps) == 0 {
-			// Missing vectors with nothing to embed (text that can never be
-			// embedded): look again later, not on every search.
+		if len(ps) == 0 && err == nil {
 			p.retryAt = time.Now().Add(10 * time.Minute)
 		}
 		sv.mu.Unlock()
 	}()
 	for start := 0; err == nil && start < len(ps); start += 16 {
 		batch := ps[start:min(start+16, len(ps))]
-		ins := make([]Input, len(batch))
+		texts := make([]string, len(batch))
 		for i, x := range batch {
-			ins[i] = x.in
+			texts[i] = formatDoc(x.title, x.body)
 		}
-		vecs, errs := sv.ai.EmbedEach(ins)
+		vecs, embErr := local.embed(texts, false)
+		if embErr != nil {
+			err = embErr
+			break
+		}
 		for i, x := range batch {
-			switch {
-			case errs[i] == nil:
-				err = p.s.SetVec(x.chunkID, vecs[i], sv.ai.embedID)
-				stored++
-			case isPermanent(errs[i]):
-				err = p.s.SetError(x.chunkID, errs[i].Error())
-			default:
-				err = errs[i]
-			}
-			if err != nil {
+			if err = p.s.SetVec(x.id, vecs[i], sv.embedder); err != nil {
 				break
 			}
+			stored++
 		}
 	}
 	if err != nil {
@@ -437,7 +409,7 @@ func (sv *server) backfill(p *served) {
 		p.retryAt = time.Now().Add(time.Minute)
 		sv.mu.Unlock()
 	}
-	if stored > 0 && sv.ai.local {
+	if stored > 0 {
 		// A backfill leaves the model's buffer pool at its largest (1.15 GB
 		// resident after re-embedding 197 chunks, against about 500 MB);
 		// a server that idles for half an hour should give it back.
@@ -445,8 +417,6 @@ func (sv *server) backfill(p *served) {
 		debug.FreeOSMemory()
 	}
 }
-
-var backfillDelay = 2 * time.Second
 
 var startOnce sync.Once
 
@@ -479,16 +449,16 @@ type embedRequest struct {
 }
 
 // handleEmbed embeds texts for a command with the model this server holds.
-// It refuses a request for another embedder (a server of another version,
-// or another model), and the command embeds by itself.
+// It refuses a request for another embedder (a server of another version),
+// and the command embeds by itself.
 func (sv *server) handleEmbed(w http.ResponseWriter, r *http.Request) {
 	var req embedRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Inputs) == 0 {
 		http.Error(w, "give embedder and inputs", http.StatusBadRequest)
 		return
 	}
-	if !sv.ai.local || req.Embedder != sv.ai.embedID {
-		http.Error(w, "this server embeds with "+sv.ai.embedID, http.StatusConflict)
+	if req.Embedder != sv.embedder {
+		http.Error(w, "this server embeds with "+sv.embedder, http.StatusConflict)
 		return
 	}
 	sv.mu.Lock()
@@ -520,18 +490,9 @@ func serverEmbed(inputs []string) ([][]float32, bool) {
 	return vecs, true
 }
 
-// settings names what decides a search's results, keys aside: the
-// embedder, the chat model and the reranker.
-func (e *AI) settings() string {
-	extra, _ := json.Marshal(e.chatExtra)
-	return strings.Join([]string{e.embedID, e.chatURL, e.chatModel, string(extra), e.rerankURL, e.rerankModel}, "|")
-}
-
-// handleQuery runs a command's whole text search: ranking from memory under
-// the lock, then the reranker outside it, over a connection kept warm
-// between searches. It refuses a client of another version or settings
-// (409), which then searches by itself; when its own settings file has
-// moved on, the server also quits, so the next command starts a current one.
+// handleQuery runs a command's whole text search from memory under the lock.
+// It refuses a client of another version or embedder (409), which then
+// searches by itself.
 func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	var req query
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Q == "" || req.Project != slug(req.Project) || req.Project == "" {
@@ -542,29 +503,17 @@ func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this server is "+version, http.StatusConflict)
 		return
 	}
-	if req.Settings != sv.ai.settings() {
-		sv.mu.Lock()
-		check := time.Since(sv.settingsAt) > 10*time.Second
-		if check {
-			sv.settingsAt = time.Now()
-		}
-		sv.mu.Unlock()
-		if check {
-			if now, err := NewAI(); err == nil && now.settings() != sv.ai.settings() {
-				sv.stop()
-			}
-		}
-		http.Error(w, "this server has other settings", http.StatusConflict)
+	if req.Embedder != sv.embedder {
+		http.Error(w, "this server embeds with "+sv.embedder, http.StatusConflict)
 		return
 	}
 	sv.mu.Lock()
 	sv.last = time.Now()
 	p, err := sv.project(req.Project)
 	var hits []Hit
-	var hasVec bool
 	var warns []string
 	if err == nil {
-		hits, hasVec, warns, err = rankHits(p.s, sv.ai, p.idx, req)
+		hits, warns, err = rankHits(p.s, p.idx, req, true)
 	}
 	sv.mu.Unlock()
 	if errors.Is(err, os.ErrNotExist) {
@@ -581,18 +530,18 @@ func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	hits, more := finishHits(sv.ai, req, hits, hasVec)
-	json.NewEncoder(w).Encode(queryResult{Hits: hits, Warn: append(warns, more...)})
+	hits = finishHits(req, hits)
+	json.NewEncoder(w).Encode(queryResult{Hits: hits, Warn: warns})
 }
 
 // serverQuery asks a running jrnl serve to run a search; ok is false when
-// none answers for this version and these settings. err is the search's
-// own failure, which the command reports.
-func serverQuery(ai *AI, req query) (res queryResult, ok bool, err error) {
-	req.Version, req.Settings = version, ai.settings()
+// none answers for this version and embedder. err is the search's own failure,
+// which the command reports.
+func serverQuery(req query) (res queryResult, ok bool, err error) {
+	req.Version, req.Embedder = version, localID
 	body, _ := json.Marshal(req)
 	c := socketClient(socketPath())
-	c.Timeout = embedDeadline + rerankDeadline + 2*time.Second
+	c.Timeout = 5 * time.Second
 	r, err := c.Post("http://jrnl/query", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return res, false, nil

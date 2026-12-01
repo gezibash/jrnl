@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -22,7 +21,7 @@ import (
 	"unicode"
 )
 
-const usage = `jrnl — per-project journal
+const usage = `jrnl — air-gapped per-project journal
 
   jrnl add [flags] [body…]     add an entry (body from args or stdin); prints its ID
       --title T                default: first line of body
@@ -31,7 +30,6 @@ const usage = `jrnl — per-project journal
       --link ID                related entry (ID prefix is enough), repeatable
       --supersedes ID          an earlier entry this one replaces, such as an older decision; repeatable
       --file PATH              file the entry is about, repeatable
-      --attach PATH[::CAPTION] image, video or audio, repeatable
       --at WHEN                when it happened (default now), e.g. yesterday
       --open                   track it as open until closed (todo entries start open)
   jrnl close ID… [--note TEXT] mark entries closed; the note is saved as an entry linked to them
@@ -39,23 +37,20 @@ const usage = `jrnl — per-project journal
       --supersedes             FROM replaces TO: TO is shown as superseded
       --rm                     remove the link between them
   jrnl reopen ID…              mark entries open again
-  jrnl rm ID…                  delete entries for good, with their attachments and the summaries citing them
+  jrnl rm ID…                  delete entries for good and rewrite the database
   jrnl show ID…                print entries as markdown (ID prefix is enough); also read, open
   jrnl list [filters]          newest first; --oldest for oldest first
-  jrnl search [filters] QUERY  keyword + semantic search over entries and attachment descriptions
+  jrnl search [filters] QUERY  keyword + semantic search over entries
       --newest | --oldest      the latest / the first matches, instead of the best
-      --fast                   no reranker, and only hits that clearly match (see jrnl serve)
+      --fast                   only hits that clearly match (same gate as jrnl serve)
       --min-score S            drop hits whose meaning score (cosine) is under S
-  jrnl search --like FILE      find attachments whose description is like FILE's
   jrnl sessions [filters]      recent sessions: last active, how many entries, last title
   jrnl stats [filters]         counts by kind, tag and author
-  jrnl summarize [filters]     summary of a period, citing entry IDs; saved and reused
-      --refresh                write it again even if nothing changed
-  jrnl reindex                 describe and embed whatever failed earlier
-      --prune                  also delete the vectors of embedding models no longer set up
+  jrnl reindex                 download the built-in embedding model (once) and embed pending entries
+      --prune                  also delete vectors from older model revisions
   jrnl backup                  consistent copy of the database
   jrnl where                   print this project's journal directory
-  jrnl doctor                  what is set up, and how to turn on the rest
+  jrnl doctor                  check the journal, built-in model and server
   jrnl serve [--background]    answer fast searches from memory over ~/.journal/.run/jrnl.sock (for agent hooks)
   jrnl version
 
@@ -69,20 +64,9 @@ WHEN, in local time: today, yesterday, 3 days ago, monday, last monday,
 --session last: the most recent session before this one.
 every command: --project P (default: from git remote, else directory name)
 
-jrnl works with no setup: entries, filters, keyword and meaning search. Optional parts,
-each a role in ~/.config/jrnl/config.toml (or JRNL_CONFIG) that names a provider
-and a model; see the README:
-  [embed]             search by meaning, any OpenAI-compatible API
-                      (default: bge-small-en-v1.5 inside jrnl, downloaded once)
-  [chat]              reranking, summaries, captions (a model that reads images)
-  [rerank]            faster reranking: a Cohere-style /rerank API
-  [media_embed]       search --like by look and sound (Cloudflare Workers AI);
-                      without it, --like compares descriptions
-  audio transcripts   parakeet-mlx through mise or uvx (Apple silicon)
-JRNL_<ROLE>_URL, _KEY and _MODEL (ROLE: EMBED, CHAT, RERANK) and JRNL_CHAT_EXTRA
-override the file. Keys come from variables, which jrnl also reads from
-JRNL_ENV_FILE (default ~/.config/jrnl/.env), such as a mounted 1Password Environment.
-jrnl doctor shows which are on. jrnl reindex indexes what was saved before setup.
+jrnl runs completely offline with no API keys or config file. Search by meaning
+uses the built-in BAAI/bge-small-en-v1.5 model (downloaded once, 128 MB, via
+jrnl reindex or jrnl serve); keyword search works even without it.
 `
 
 func main() {
@@ -94,7 +78,7 @@ func main() {
 		"add": cmdAdd, "show": cmdShow, "read": cmdShow, "open": cmdShow, "list": cmdList, "ls": cmdList, "search": cmdSearch,
 		"reindex": cmdReindex, "backup": cmdBackup, "where": cmdWhere,
 		"sessions": cmdSessions, "stats": cmdStats, "close": cmdClose, "reopen": cmdReopen, "link": cmdLink, "rm": cmdRm,
-		"summarize": cmdSummarize, "summarise": cmdSummarize, "doctor": cmdDoctor, "serve": cmdServe,
+		"doctor": cmdDoctor, "serve": cmdServe,
 	}
 	name := os.Args[1]
 	if name == "version" || name == "--version" {
@@ -118,18 +102,6 @@ func main() {
 
 // version is set at release build time: -ldflags "-X main.version=1.0.0".
 var version = "dev"
-
-// Media vectors serve only search --like. Embedding a 941 MB video peaked
-// at 7.6 GB of memory before Workers AI rejected it with 413, while 52 MB
-// went through. Larger files are matched by their description.
-const maxRawBytes = 50 << 20
-
-// Search deadlines. Past them, search falls back to keyword-only results
-// (embedding) or keyword+vector order (rerank) instead of waiting.
-const (
-	embedDeadline  = 3 * time.Second
-	rerankDeadline = 4 * time.Second
-)
 
 type multi []string
 
@@ -224,12 +196,11 @@ func cmdAdd(args []string) error {
 	kind := fs.String("kind", "note", "")
 	author := fs.String("author", defaultAuthor(), "")
 	session := fs.String("session", os.Getenv("CLAUDE_CODE_SESSION_ID"), "")
-	var tags, links, supersedes, files, attach multi
+	var tags, links, supersedes, files multi
 	fs.Var(&tags, "tag", "")
 	fs.Var(&links, "link", "")
 	fs.Var(&supersedes, "supersedes", "")
 	fs.Var(&files, "file", "")
-	fs.Var(&attach, "attach", "")
 	at := fs.String("at", "", "")
 	open_ := fs.Bool("open", false, "")
 	pos, err := parse(fs, args)
@@ -246,7 +217,7 @@ func cmdAdd(args []string) error {
 		body = string(b)
 	}
 	body = strings.TrimSpace(body)
-	if body == "" && *title == "" && len(attach) == 0 {
+	if body == "" && *title == "" {
 		return fmt.Errorf("empty entry: give a body as arguments or on stdin")
 	}
 	if *title == "" {
@@ -294,26 +265,7 @@ func cmdAdd(args []string) error {
 	if *open_ || *kind == "todo" {
 		e.Status = "open"
 	}
-	for _, a := range attach {
-		path, caption, _ := strings.Cut(a, "::")
-		asset, err := s.Ingest(path, caption)
-		if err != nil {
-			return fmt.Errorf("attach %s: %w", path, err)
-		}
-		e.Assets = append(e.Assets, asset)
-	}
-
-	// The entry is saved first; describing and embedding happen after, outside
-	// the write lock, and anything that fails stays queued for `jrnl reindex`.
-	chunks := []Chunk{{Modality: "text"}}
-	for _, a := range e.Assets {
-		if m := a.Modality(); m != "" && a.Bytes <= maxRawBytes {
-			chunks = append(chunks, Chunk{Hash: a.Hash, Modality: m})
-		} else if m == "" {
-			fmt.Fprintf(os.Stderr, "jrnl: %s stored but not searchable by content (%s is not image, video or audio)\n", a.Name, a.Mime)
-		}
-	}
-	if err := s.Insert(e, chunks); err != nil {
+	if err := s.Insert(e); err != nil {
 		return err
 	}
 	// Print the ID as soon as the entry is saved, so a later failure can't
@@ -322,9 +274,7 @@ func cmdAdd(args []string) error {
 	if e.Kind == "decision" && len(e.Supersedes) == 0 {
 		suggestSupersedes(e)
 	}
-	if ai, err := NewAI(); err != nil {
-		fmt.Fprintf(os.Stderr, "jrnl: saved without embedding (run `jrnl reindex` later): %v\n", err)
-	} else if _, err := process(s, ai, e.ID, true); err != nil {
+	if _, _, _, err := embedPending(s, e.ID, false, false, true); err != nil {
 		return err
 	}
 	return nil
@@ -425,15 +375,11 @@ func cmdRm(args []string) error {
 		}
 		ids, titles = append(ids, id), append(titles, e.Title)
 	}
-	summaries, err := s.Remove(ids)
-	if err != nil {
+	if err := s.Remove(ids); err != nil {
 		return err
 	}
 	for i, id := range ids {
 		fmt.Printf("%s  removed  %s\n", id, titles[i])
-	}
-	if summaries > 0 {
-		fmt.Fprintf(os.Stderr, "jrnl: also removed %d saved summary(ies) that cited them; `jrnl summarize` writes them again\n", summaries)
 	}
 	if bs, _ := filepath.Glob(filepath.Join(s.dir, "backups", "*.db")); len(bs) > 0 {
 		fmt.Fprintf(os.Stderr, "jrnl: %d backup(s) in %s may still hold them\n", len(bs), filepath.Join(s.dir, "backups"))
@@ -516,18 +462,6 @@ func printEntry(e Entry) {
 	if e.Session != "" {
 		field("session", yamlString(e.Session))
 	}
-	if len(e.Assets) > 0 {
-		b.WriteString("attachments:\n")
-		for _, a := range e.Assets {
-			fmt.Fprintf(&b, "  - path: %s\n    name: %s\n    type: %s\n", yamlString(a.Path), yamlString(a.Name), a.Mime)
-			if a.Caption != "" {
-				fmt.Fprintf(&b, "    caption: %s\n", yamlString(a.Caption))
-			}
-			if a.Description != "" {
-				fmt.Fprintf(&b, "    description: %s\n", yamlString(oneLine(a.Description)))
-			}
-		}
-	}
 	b.WriteString("---\n")
 	if body := strings.TrimSpace(e.Body); body != "" {
 		b.WriteString("\n" + body + "\n")
@@ -550,9 +484,6 @@ func summaryLine(e Entry) string {
 	}
 	for _, t := range e.Tags {
 		line += " #" + t
-	}
-	if n := len(e.Assets); n > 0 {
-		line += fmt.Sprintf("  [%d attachment(s)]", n)
 	}
 	return line
 }
@@ -646,7 +577,6 @@ func cmdStats(args []string) error {
 func cmdSearch(args []string) error {
 	fs, project := newFlags("search")
 	f, limit := filterFlags(fs)
-	like := fs.String("like", "", "")
 	newest := fs.Bool("newest", false, "")
 	oldest := fs.Bool("oldest", false, "")
 	fast := fs.Bool("fast", false, "")
@@ -657,8 +587,8 @@ func cmdSearch(args []string) error {
 	}
 	req := query{Q: strings.TrimSpace(strings.Join(pos, " ")), Filter: *f, Limit: *limit, Fast: *fast,
 		MinScore: *minScore, Me: os.Getenv("CLAUDE_CODE_SESSION_ID")}
-	if req.Q == "" && *like == "" {
-		return fmt.Errorf("search: give a query, or --like FILE")
+	if req.Q == "" {
+		return fmt.Errorf("search: give a query")
 	}
 	switch {
 	case *newest && *oldest:
@@ -668,15 +598,6 @@ func cmdSearch(args []string) error {
 	case *oldest:
 		req.Order = "oldest"
 	}
-	ai, err := NewAI()
-	if err != nil {
-		return err
-	}
-	if *like != "" {
-		return searchLike(ai, *project, *like, req)
-	}
-	// A running jrnl serve answers from memory, and keeps the reranker's
-	// connection warm: the TLS handshake alone took 350-520 ms here.
 	req.Project = *project
 	if req.Project == "" {
 		req.Project = detectGit().project
@@ -690,7 +611,7 @@ func cmdSearch(args []string) error {
 	if err := req.Filter.pinDates(); err != nil {
 		return err
 	}
-	if res, ok, err := serverQuery(ai, req); err != nil {
+	if res, ok, err := serverQuery(req); err != nil {
 		return err
 	} else if ok {
 		printWarnings(res.Warn)
@@ -704,25 +625,23 @@ func cmdSearch(args []string) error {
 		return err
 	}
 	defer s.Close()
-	idx, err := buildMemIndex(s, ai.embedID)
+	idx, err := buildMemIndex(s, localID)
 	if err != nil {
 		return err
 	}
-	hits, hasVec, warns, err := rankHits(s, ai, idx, req)
+	hits, warns, err := rankHits(s, idx, req, false)
 	if err != nil {
 		return err
 	}
-	hits, w := finishHits(ai, req, hits, hasVec)
-	printWarnings(append(warns, w...))
+	hits = finishHits(req, hits)
+	printWarnings(warns)
 	printHits(os.Stdout, hits)
 	return nil
 }
 
 // query is one text search, as a command sends it to jrnl serve.
 type query struct {
-	// The client's version and settings: a server answers only when they
-	// match its own, so a stale server never ranks with other settings.
-	Version, Settings string
+	Version, Embedder string
 	Project, Q        string
 	Filter            Filter
 	Limit             int
@@ -743,79 +662,53 @@ func printWarnings(warns []string) {
 	}
 }
 
-// rankHits embeds the question and ranks the journal: everything that
-// reads the store. The rest of a search (finishHits) needs no store, so jrnl
-// serve runs it outside its lock.
-func rankHits(s *Store, ai *AI, idx *memIndex, r query) (hits []Hit, hasVec bool, warns []string, err error) {
+// rankHits embeds the question locally and ranks the journal.
+func rankHits(s *Store, idx *memIndex, r query, serving bool) (hits []Hit, warns []string, err error) {
 	f := r.Filter
 	if err := resolveFilter(s, &f, r.Me); err != nil {
-		return nil, false, nil, err
+		return nil, nil, err
 	}
 	var qvec []float32
-	vecs, aiErr := ai.Interactive(embedDeadline).Embed([]Input{{Text: r.Q, Query: true}})
-	if aiErr == nil {
+	vecs, embErr := embedTexts([]string{formatQuery(r.Q)}, serving, false)
+	if embErr == nil {
 		qvec = vecs[0]
-	} else if !awaitingSetup(s, aiErr) {
-		// Without embeddings set up, keyword search is how jrnl works; hits
-		// are marked (keyword). Say so only when it finds nothing.
-		warns = append(warns, fmt.Sprintf("keyword search only: %v", aiErr))
+	} else if !errors.Is(embErr, errNoModel) {
+		warns = append(warns, fmt.Sprintf("keyword search only: %v", embErr))
 	}
 	only, err := s.allowed(f)
 	if err != nil {
-		return nil, false, nil, err
+		return nil, nil, err
 	}
 	cands := idx.rank(r.Q, qvec, only, r.Order)
 	fast := r.Fast && r.Order == ""
 	if fast {
-		g := gateFor(ai.embedModel)
+		g := localGate
 		if r.MinScore >= 0 {
 			g = gate{float32(r.MinScore), float32(r.MinScore)}
 		}
 		cands = gateCut(cands, qvec != nil, g, r.Limit)
 	}
 	if hits, err = s.hits(cands, r.Q); err != nil {
-		return nil, false, nil, err
+		return nil, nil, err
 	}
 	if fast {
-		return hits, qvec != nil, warns, nil
+		return hits, warns, nil
 	}
-	if len(hits) == 0 && aiErr != nil && awaitingSetup(s, aiErr) {
-		warns = append(warns, "no keyword match; search by meaning is off (see `jrnl doctor`)")
+	if len(hits) == 0 && errors.Is(embErr, errNoModel) {
+		warns = append(warns, "no keyword match; search by meaning is off (run `jrnl reindex` once)")
 	}
 	if qvec != nil && r.MinScore > 0 {
 		hits = slices.DeleteFunc(hits, func(h Hit) bool { return float64(h.Sim) < r.MinScore })
 	}
-	return hits, qvec != nil, warns, nil
+	return hits, warns, nil
 }
 
-// finishHits reranks, orders and cuts ranked hits.
-func finishHits(ai *AI, r query, hits []Hit, hasVec bool) ([]Hit, []string) {
+// finishHits orders and trims ranked hits.
+func finishHits(r query, hits []Hit) []Hit {
 	if r.Fast && r.Order == "" {
-		return hits, nil
-	}
-	var warns []string
-	if hasVec && r.Q != "" && len(hits) > 1 {
-		k := min(r.Limit, 20)
-		if r.Order != "" {
-			k = 0 // every relevant entry; sorted by date below
-		}
-		var w string
-		if hits, w = rerank(ai.Interactive(rerankDeadline), r.Q, hits, k); w != "" {
-			warns = append(warns, w)
-		}
+		return hits
 	}
 	if r.Order != "" {
-		// The reranker's picks are the relevant ones; show them in date
-		// order. Without a reranker, all candidates in date order.
-		var picked []Hit
-		for _, h := range hits {
-			if slices.Contains(h.Via, "reranked") {
-				picked = append(picked, h)
-			}
-		}
-		if len(picked) > 0 {
-			hits = picked
-		}
 		sort.SliceStable(hits, func(i, j int) bool {
 			if r.Order == "oldest" {
 				return hits[i].Entry.TS < hits[j].Entry.TS
@@ -826,54 +719,7 @@ func finishHits(ai *AI, r query, hits []Hit, hasVec bool) ([]Hit, []string) {
 	if len(hits) > r.Limit {
 		hits = hits[:r.Limit]
 	}
-	return hits, warns
-}
-
-// searchLike finds attachments like a file. --like ranks media of the same
-// kind by their vectors when a media embedder is set up (vectors compare
-// well within one modality, not across them). Without one, it describes the
-// file the way attachments are described and ranks the descriptions most
-// like it.
-func searchLike(ai *AI, project, like string, r query) error {
-	s, _, err := open(project, false)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	if err := resolveFilter(s, &r.Filter, r.Me); err != nil {
-		return err
-	}
-	a := Asset{Path: like, Name: filepath.Base(like), Mime: mediaTypes[strings.ToLower(filepath.Ext(like))]}
-	if a.Modality() == "" {
-		return fmt.Errorf("--like needs an image, video or audio file")
-	}
-	in, modalities, embedder := Input{File: a.Path, Mime: a.Mime}, []string{a.Modality()}, ai.mediaID
-	if ai.mediaErr != nil {
-		desc, err := ai.Describe(a)
-		if err != nil {
-			return fmt.Errorf("--like: %w", err)
-		}
-		in, modalities, embedder = captionInput(a.Name, "", desc), []string{"caption"}, ai.embedID
-	}
-	vecs, err := ai.Embed([]Input{in})
-	if err != nil {
-		return err
-	}
-	cands, err := nearest(vecs[0], s.chunkVecs(embedder, modalities, r.Filter))
-	if err != nil {
-		return err
-	}
-	hits, err := s.hits(cands, "")
-	if err != nil {
-		return err
-	}
-	if r.MinScore > 0 {
-		hits = slices.DeleteFunc(hits, func(h Hit) bool { return float64(h.Sim) < r.MinScore })
-	}
-	r.Q, r.Fast = "", false
-	hits, _ = finishHits(ai, r, hits, true)
-	printHits(os.Stdout, hits)
-	return nil
+	return hits
 }
 
 func printHits(w io.Writer, hits []Hit) {
@@ -883,9 +729,6 @@ func printHits(w io.Writer, hits []Hit) {
 			fmt.Fprintf(w, "    %s\n", oneLine(h.Snippet))
 		} else if h.Entry.Body != "" {
 			fmt.Fprintf(w, "    %s\n", truncate(oneLine(h.Entry.Body), 160))
-		}
-		if h.Match != "" {
-			fmt.Fprintf(w, "    matched %s\n", h.Match)
 		}
 	}
 }
@@ -901,29 +744,21 @@ func cmdReindex(args []string) error {
 		return err
 	}
 	defer s.Close()
-	ai, err := NewAI()
+	embedded, waiting, lastErr, err := embedPending(s, "", false, true, false)
 	if err != nil {
 		return err
 	}
-	ai.download = true // reindex is how the embedding model gets downloaded
-	r, err := process(s, ai, "", false)
-	if err != nil {
-		return err
-	}
-	fmt.Printf("described %d file(s), embedded %d pending chunk(s)", r.described, r.embedded)
-	if r.failed > 0 {
-		fmt.Printf(", %d can never be processed", r.failed)
-	}
-	if r.waiting > 0 {
-		fmt.Printf(", %d still pending (%v)", r.waiting, r.lastErr)
+	fmt.Printf("embedded %d pending entry(ies)", embedded)
+	if waiting > 0 {
+		fmt.Printf(", %d still pending (%v)", waiting, lastErr)
 	}
 	fmt.Println()
 	if *prune {
-		unused, err := s.Unused(ai.embedID, ai.mediaID)
+		unused, err := s.Unused(localID)
 		if err != nil {
 			return err
 		}
-		if err := s.Prune(ai.embedID, ai.mediaID); err != nil {
+		if err := s.Prune(localID); err != nil {
 			return err
 		}
 		for _, u := range unused {
@@ -1137,6 +972,14 @@ func firstLine(body string) string {
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
 func localTime(ts string) string {
 	t, err := time.Parse(time.RFC3339, ts)
 	if err != nil {
@@ -1145,66 +988,9 @@ func localTime(ts string) string {
 	return t.Local().Format("2006-01-02 15:04")
 }
 
-func localDate(ts string) string {
-	t := localTime(ts)
-	if len(t) >= 10 {
-		return t[:10]
-	}
-	return t
-}
-
 func isTerminal(f *os.File) bool {
 	st, err := f.Stat()
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
-}
-
-// rerank reorders hits with Gemma; the ones it picks come first, marked
-// "reranked", then the rest in fused order. If the call fails, the fused
-// order stands.
-// k is how many best entries to ask for; 0 asks for every relevant one.
-func rerank(ai *AI, q string, hits []Hit, k int) ([]Hit, string) {
-	// Entries with identical text are shown to the reranker once.
-	var items []string
-	var itemHit []int
-	seen := map[string]bool{}
-	for i, h := range hits {
-		text := truncate(oneLine(h.Entry.Body), 400)
-		for _, a := range h.Entry.Assets {
-			if a.Description != "" {
-				text += " | attachment: " + truncate(oneLine(a.Description), 200)
-			}
-		}
-		if !seen[text] {
-			seen[text] = true
-			items = append(items, text)
-			itemHit = append(itemHit, i)
-		}
-	}
-	order, err := ai.Rerank(q, items, k)
-	if errors.Is(err, errNoChat) {
-		return hits, "" // not set up; `jrnl doctor` says so
-	}
-	if err != nil {
-		return hits, fmt.Sprintf("not reranked: %v", err)
-	}
-	if len(order) == 0 {
-		return hits, "no entry clearly answers this; showing the closest matches"
-	}
-	out := make([]Hit, 0, len(hits))
-	picked := map[int]bool{}
-	for _, it := range order {
-		i := itemHit[it]
-		h := hits[i]
-		h.Via = append(h.Via, "reranked")
-		out = append(out, h)
-		picked[i] = true
-	}
-	for i, h := range hits {
-		if !picked[i] {
-			out = append(out, h)
-		}
-	}
-	return out, ""
 }
 
 func cmdClose(args []string) error {
@@ -1256,13 +1042,11 @@ func setStatus(project string, prefixes []string, status, note string) error {
 			Author: defaultAuthor(), Kind: "log", Branch: g.branch, Commit: g.commit,
 			Title: "Closed: " + truncate(strings.Join(titles, "; "), 70), Body: note, Closes: ids,
 		}
-		if err := s.Insert(ne, []Chunk{{Modality: "text"}}); err != nil {
+		if err := s.Insert(ne); err != nil {
 			return err
 		}
-		if ai, err := NewAI(); err == nil {
-			if _, err := process(s, ai, ne.ID, true); err != nil {
-				return err
-			}
+		if _, _, _, err := embedPending(s, ne.ID, false, false, true); err != nil {
+			return err
 		}
 		closedBy = ne.ID
 	}
@@ -1275,16 +1059,11 @@ func setStatus(project string, prefixes []string, status, note string) error {
 	return nil
 }
 
-// cmdDoctor shows which optional parts of jrnl are on and how to turn on the
-// rest. It never prints a credential, and it exits 0 when parts are off:
-// a journal with none of them is still a working journal.
+// cmdDoctor checks the journal, the built-in embedding model, mise shims
+// and jrnl serve.
 func cmdDoctor(args []string) error {
 	fs, project := newFlags("doctor")
 	if _, err := parse(fs, args); err != nil {
-		return err
-	}
-	ai, err := NewAI()
-	if err != nil {
 		return err
 	}
 	// Works before the first entry too: it is how setup is checked.
@@ -1297,13 +1076,13 @@ func cmdDoctor(args []string) error {
 	var unused []Count
 	if s != nil {
 		defer s.Close()
-		if unused, err = s.Unused(ai.embedID, ai.mediaID); err != nil {
+		if unused, err = s.Unused(localID); err != nil {
 			return err
 		}
 		if total, _, _, _, err = s.Stats(Filter{}); err != nil {
 			return err
 		}
-		if waiting, err = s.Waiting(ai.embedID, ai.mediaID); err != nil {
+		if waiting, err = s.Waiting(localID); err != nil {
 			return err
 		}
 	}
@@ -1330,7 +1109,7 @@ func cmdDoctor(args []string) error {
 	}
 	fmt.Println()
 	for _, u := range unused {
-		fmt.Printf("%-10s %d vector(s) from %s, which is not set up now; `jrnl reindex --prune` deletes them\n", "", u.N, u.Key)
+		fmt.Printf("%-10s %d vector(s) from %s, which is no longer used; `jrnl reindex --prune` deletes them\n", "", u.N, u.Key)
 	}
 	row("basics", true, "add, list, show, keyword search, stats, close", "")
 	if p, err := exec.LookPath("jrnl"); err == nil {
@@ -1340,92 +1119,31 @@ func cmdDoctor(args []string) error {
 			fmt.Printf("%-10s      and mise activate in your shell (see the README)\n", "")
 		}
 	}
-
-	// where says which setting chose a role, when it wasn't a default.
-	where := func(role string) string {
-		if f := ai.from[role]; f != "" {
-			return " (" + f + ")"
-		}
-		return ""
-	}
-	if _, err := os.Stat(configFile()); err == nil {
-		fmt.Printf("%-10s %s\n", "config", configFile())
-	}
-	embedOn, how := embedStatus(ai)
-	if embedOn {
-		how += where("embed")
-	}
+	embedOn, how := embedStatus()
 	row("embedding", embedOn, "search by meaning, not only exact words", how)
-	how = "[chat] in " + configFile() + ", or JRNL_CHAT_URL, JRNL_CHAT_KEY, JRNL_CHAT_MODEL"
-	if ai.chatErr == nil {
-		how = ai.chatModel + " at " + ai.chatURL + where("chat")
-	}
-	row("chat", ai.chatErr == nil, "reranking, summaries, captions for images and video", how)
-	if ai.rerankURL != "" {
-		row("reranker", true, "ranks search results; chat still answers --newest and --oldest",
-			ai.rerankModel+" at "+ai.rerankURL+where("rerank"))
-	}
-	how = "[media_embed] with a cloudflare provider in config.toml; until then --like compares descriptions"
-	mediaOn := ai.mediaErr == nil
-	if mediaOn {
-		if _, run, err := ai.media.cloudflareURLs(); err != nil {
-			mediaOn, how = false, err.Error()
-		} else {
-			how = ai.media.model + " at " + run + where("media_embed")
-		}
-	}
-	row("--like", mediaOn, "find attachments that look or sound alike", how)
-	_, ffErr := exec.LookPath("ffmpeg")
-	how = ""
-	if ffErr != nil {
-		how = "install ffmpeg"
-	}
-	row("ffmpeg", ffErr == nil, "reading video and audio attachments", how)
-	_, miseErr := exec.LookPath("mise")
-	_, uvxErr := exec.LookPath("uvx")
-	appleSilicon := runtime.GOOS == "darwin" && runtime.GOARCH == "arm64"
-	parakeetOn := appleSilicon && (miseErr == nil || uvxErr == nil)
-	how = ""
-	if !parakeetOn {
-		how = "install mise or uv (runs parakeet-mlx)"
-		if !appleSilicon {
-			how = "needs a Mac with Apple silicon"
-		}
-	}
-	row("parakeet", parakeetOn, "transcripts of audio and video", how)
 	running, emb, ok := runningServer(socketPath())
 	how = "`jrnl serve --background`; jrnl add starts it when entries wait for the embedding model"
 	if ok {
 		how = "server " + running + " running at " + socketPath()
-		if running == version && emb != ai.embedID {
-			how += ", embedding with " + emb + " (started under other settings)"
+		if running == version && emb != localID {
+			how += ", embedding with " + emb
 		}
 	}
 	row("serve", ok, "searches from memory in milliseconds, for coding-agent hooks", how)
 	if waiting > 0 {
-		fmt.Println("\nAfter turning a part on, run `jrnl reindex` to index what was saved before.")
+		fmt.Println("\nRun `jrnl reindex` to embed entries saved before the model was downloaded.")
 	}
 	return nil
 }
 
-// embedStatus embeds one word, which works the same on every provider.
-func embedStatus(ai *AI) (bool, string) {
-	if ai.local && !localDownloaded() {
+func embedStatus() (bool, string) {
+	if !localDownloaded() {
 		return false, "run `jrnl reindex` once: it downloads " + localModel + " (" + localSize + ") and embeds what waited"
 	}
-	_, err := ai.Interactive(10 * time.Second).embedText([]string{"jrnl doctor"})
-	if err == nil && ai.local {
-		return true, localModel + " in this binary (" + localDir() + ")"
+	if _, err := embedTexts([]string{"jrnl doctor"}, false, false); err != nil {
+		return false, err.Error()
 	}
-	if err == nil {
-		return true, ai.embedModel + " at " + ai.embedURL
-	}
-	var down embedDown
-	if errors.As(err, &down) && !down.set {
-		return false, "install Ollama (ollama.com), run `ollama serve`, then `ollama pull " + ollamaModel +
-			"`; or set [embed] in config.toml (or JRNL_EMBED_URL, JRNL_EMBED_MODEL) for any OpenAI-compatible API"
-	}
-	return false, err.Error()
+	return true, localModel + " in this binary (" + localDir() + ")"
 }
 
 // isMiseShim says the jrnl at p runs mise first: a link to the mise binary,
