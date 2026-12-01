@@ -629,7 +629,7 @@ func cmdSearch(args []string) error {
 	if err != nil {
 		return err
 	}
-	hits, warns, err := rankHits(s, idx, req, false)
+	hits, warns, err := rankHits(s, idx, req, nil)
 	if err != nil {
 		return err
 	}
@@ -663,16 +663,23 @@ func printWarnings(warns []string) {
 }
 
 // rankHits embeds the question locally and ranks the journal.
-func rankHits(s *Store, idx *memIndex, r query, serving bool) (hits []Hit, warns []string, err error) {
+func rankHits(s *Store, idx *memIndex, r query, embedQ func(string) ([]float32, error)) (hits []Hit, warns []string, err error) {
 	f := r.Filter
 	if err := resolveFilter(s, &f, r.Me); err != nil {
 		return nil, nil, err
 	}
+	if embedQ == nil {
+		embedQ = func(q string) ([]float32, error) {
+			v, err := embedTexts([]string{formatQuery(q)}, false, false)
+			if err != nil {
+				return nil, err
+			}
+			return v[0], nil
+		}
+	}
 	var qvec []float32
-	vecs, embErr := embedTexts([]string{formatQuery(r.Q)}, serving, false)
-	if embErr == nil {
-		qvec = vecs[0]
-	} else if !errors.Is(embErr, errNoModel) {
+	qvec, embErr := embedQ(r.Q)
+	if embErr != nil && !errors.Is(embErr, errNoModel) {
 		warns = append(warns, fmt.Sprintf("keyword search only: %v", embErr))
 	}
 	only, err := s.allowed(f)
@@ -729,6 +736,9 @@ func printHits(w io.Writer, hits []Hit) {
 			fmt.Fprintf(w, "    %s\n", oneLine(h.Snippet))
 		} else if h.Entry.Body != "" {
 			fmt.Fprintf(w, "    %s\n", truncate(oneLine(h.Entry.Body), 160))
+		}
+		if h.MatchFile != "" {
+			fmt.Fprintf(w, "    file: %s\n", h.MatchFile)
 		}
 	}
 }

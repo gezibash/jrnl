@@ -9,11 +9,12 @@ const (
 )
 
 type Hit struct {
-	Entry   Entry
-	Score   float64
-	Sim     float32  // meaning score: cosine of the vector match, 0 for keyword only
-	Via     []string // "keyword", "vector"
-	Snippet string
+	Entry     Entry
+	Score     float64
+	Sim       float32  // meaning score: cosine of the vector match, 0 for keyword only
+	Via       []string // "keyword", "vector"
+	Snippet   string
+	MatchFile string // first attached file matching query terms, if any
 }
 
 // Words too common to mean anything. With OR between terms, "a beeping tone"
@@ -77,13 +78,29 @@ func (s *Store) hits(cands []candidate, q string) ([]Hit, error) {
 		byID[e.ID] = e
 	}
 	terms := queryTerms(q)
+	var want map[string]bool
+	if len(terms) > 0 {
+		want = make(map[string]bool, len(terms))
+		for _, t := range terms {
+			want[t] = true
+		}
+	}
 	hits := make([]Hit, 0, len(entries))
 	for _, c := range cands {
 		e, ok := byID[c.id]
 		if !ok {
 			continue
 		}
-		hits = append(hits, Hit{Entry: e, Score: c.score, Sim: c.sim, Via: c.via, Snippet: snippet(e.Body, terms)})
+		var matchFile string
+		if len(want) > 0 {
+			for _, f := range e.Files {
+				if textMatchesTerms(f, want) {
+					matchFile = f
+					break
+				}
+			}
+		}
+		hits = append(hits, Hit{Entry: e, Score: c.score, Sim: c.sim, Via: c.via, Snippet: snippet(e.Body, terms), MatchFile: matchFile})
 	}
 	return hits, nil
 }
@@ -94,10 +111,11 @@ func (s *Store) hits(cands []candidate, q string) ([]Hit, error) {
 // score of at least both, or the vector alone with at least alone.
 type gate struct{ both, alone float32 }
 
-// bge-small-en-v1.5 ([CLS] pooling) through jrnl serve's ranking, fitted
-// 2026-11-22 on 27 reworded questions plus 18 unrelated ones: 25 of 27 shown,
-// 2 of 18 unrelated show a hit (at 159 entries: 25 of 27 and 3 of 18).
-var localGate = gate{0.64, 0.64}
+// bge-small-en-v1.5 ([CLS] pooling) through jrnl serve's ranking:
+// dual-signal agreement (keyword+vector) uses a lower threshold (0.58) than
+// vector-only matches (0.65) to keep unrelated queries out while admitting
+// true hybrid matches.
+var localGate = gate{0.58, 0.65}
 
 func (g gate) keep(c candidate) bool {
 	both := slices.Contains(c.via, "keyword") && slices.Contains(c.via, "vector")

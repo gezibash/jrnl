@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -171,10 +172,57 @@ type server struct {
 	backfillDelay time.Duration
 	mu            sync.Mutex // one search at a time: each Store has one connection
 	projects      map[string]*served
+	qcache        *queryCache
 	last          time.Time
 	quit          chan struct{}
 	quitOnce      sync.Once
 	mux           *http.ServeMux
+}
+
+const queryCacheSize = 256
+
+type queryCacheEntry struct {
+	key string
+	vec []float32
+}
+
+// queryCache is a bounded LRU cache of query embeddings held by jrnl serve.
+type queryCache struct {
+	cap   int
+	items map[string]*list.Element
+	order *list.List
+}
+
+func newQueryCache(capacity int) *queryCache {
+	return &queryCache{cap: capacity, items: make(map[string]*list.Element, capacity), order: list.New()}
+}
+
+func (c *queryCache) get(q string) ([]float32, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if el, ok := c.items[q]; ok {
+		c.order.MoveToFront(el)
+		return el.Value.(queryCacheEntry).vec, true
+	}
+	return nil, false
+}
+
+func (c *queryCache) put(q string, vec []float32) {
+	if c == nil || c.cap <= 0 {
+		return
+	}
+	if el, ok := c.items[q]; ok {
+		c.order.MoveToFront(el)
+		el.Value = queryCacheEntry{q, vec}
+		return
+	}
+	if c.order.Len() >= c.cap {
+		last := c.order.Back()
+		c.order.Remove(last)
+		delete(c.items, last.Value.(queryCacheEntry).key)
+	}
+	c.items[q] = c.order.PushFront(queryCacheEntry{q, vec})
 }
 
 // served is one project's journal and its in-memory index, updated when
@@ -189,7 +237,7 @@ type served struct {
 }
 
 func newServer() *server {
-	sv := &server{embedder: localID, backfillDelay: 2 * time.Second, projects: map[string]*served{}, last: time.Now(), quit: make(chan struct{})}
+	sv := &server{embedder: localID, backfillDelay: 2 * time.Second, projects: map[string]*served{}, qcache: newQueryCache(queryCacheSize), last: time.Now(), quit: make(chan struct{})}
 	sv.mux = http.NewServeMux()
 	sv.mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "jrnl %s %s\n", version, sv.embedder)
@@ -271,6 +319,20 @@ func (sv *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	io.WriteString(w, out.String())
 }
 
+// embedQuery embeds q using the in-process model, caching up to 256 recent
+// queries in memory. The caller holds sv.mu.
+func (sv *server) embedQuery(q string) ([]float32, error) {
+	if vec, ok := sv.qcache.get(q); ok {
+		return vec, nil
+	}
+	v, err := local.embed([]string{formatQuery(q)}, false)
+	if err != nil {
+		return nil, err
+	}
+	sv.qcache.put(q, v[0])
+	return v[0], nil
+}
+
 // search runs one fast search of project. The caller holds sv.mu.
 func (sv *server) search(project, q string, limit int, exclude ...string) ([]Hit, error) {
 	p, err := sv.project(project)
@@ -278,8 +340,8 @@ func (sv *server) search(project, q string, limit int, exclude ...string) ([]Hit
 		return nil, err
 	}
 	var qvec []float32
-	if v, err := local.embed([]string{formatQuery(q)}, false); err == nil {
-		qvec = v[0]
+	if v, err := sv.embedQuery(q); err == nil {
+		qvec = v
 	}
 	cands := slices.DeleteFunc(p.idx.rank(q, qvec, nil, ""), func(c candidate) bool { return slices.Contains(exclude, c.id) })
 	return p.s.hits(gateCut(cands, qvec != nil, localGate, limit), q)
@@ -334,6 +396,9 @@ func (sv *server) project(name string) (*served, error) {
 					return nil, err
 				}
 				if err := p.idx.loadVecs(p.s); err != nil {
+					return nil, err
+				}
+				if err := p.idx.syncSuperseded(p.s); err != nil {
 					return nil, err
 				}
 			}
@@ -513,7 +578,7 @@ func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	var hits []Hit
 	var warns []string
 	if err == nil {
-		hits, warns, err = rankHits(p.s, p.idx, req, true)
+		hits, warns, err = rankHits(p.s, p.idx, req, sv.embedQuery)
 	}
 	sv.mu.Unlock()
 	if errors.Is(err, os.ErrNotExist) {

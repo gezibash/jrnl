@@ -1,7 +1,6 @@
 package main
 
 import (
-	"container/heap"
 	"database/sql"
 	"encoding/binary"
 	"math"
@@ -15,26 +14,31 @@ import (
 )
 
 // memIndex is everything jrnl searches, in memory: an inverted index of each
-// entry's words for BM25, and the int8-quantized vectors stored for its text.
+// entry's words for BM25F, and the int8-quantized vectors stored for its text.
 type memIndex struct {
 	ids        []string
 	docByID    map[string]int32
+	titleLower []string // lowercased title per doc, for phrase matching
 	ts         []string // when each entry happened, for --newest and --oldest
 	postings   map[string][]posting
 	docLen     []int32
 	norm       []float32 // BM25's length factor per entry: k1*(1-b+b*len/avg)
 	totalLen   int64
-	maxRowid   int64 // entries' last rowid, to add new entries alone
-	deletedGen int64 // meta.deleted_gen when built, to spot deletes in O(1)
+	maxRowid   int64  // entries' last rowid, to add new entries alone
+	deletedGen int64  // meta.deleted_gen when built, to spot deletes in O(1)
+	linksGen   int64  // meta.links_gen when superseded was synced
+	superseded []bool // doc has an incoming supersedes link
 
 	// Vectors made by embedder, at most one per entry: row i belongs to
 	// entry vecDoc[i] and is vecs[i*dim:(i+1)*dim] times scale[i]. int8
 	// keeps a quarter of float32's memory; cosine moves < 0.01.
+	// docVec[doc] gives the vector row index, or -1 if unembedded.
 	embedder string
 	dim      int
 	vecs     []int8
 	scale    []float32
 	vecDoc   []int32
+	docVec   []int32
 	has      []bool // entry has a vector; one without waits for backfill
 }
 
@@ -49,8 +53,19 @@ type posting struct {
 	tf  int32
 }
 
-// buildMemIndex indexes every entry's searchable text (title, body, tags)
-// and loads the vectors embedder stored for them.
+type rankScratch struct {
+	scores    []float32
+	matched   []uint16
+	sims      []float32
+	allow     []bool
+	allowDocs []int32
+	prefSeen  []uint16
+}
+
+var rankPool = sync.Pool{New: func() any { return &rankScratch{} }}
+
+// buildMemIndex indexes every entry's searchable text (title, body, tags,
+// files) and loads the vectors embedder stored for them.
 func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
 	var gen int64
 	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'deleted_gen'`).Scan(&gen); err != nil {
@@ -61,6 +76,7 @@ func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
 		postings:   map[string][]posting{},
 		embedder:   embedder,
 		deletedGen: gen,
+		linksGen:   -1,
 	}
 	return m, m.addSince(s)
 }
@@ -90,7 +106,7 @@ func (m *memIndex) addSince(s *Store) error {
 	}
 	nNew := len(ids)
 	if nNew == 0 {
-		return nil
+		return m.syncSuperseded(s)
 	}
 
 	baseDoc := int32(len(m.ids))
@@ -98,70 +114,50 @@ func (m *memIndex) addSince(s *Store) error {
 		m.docByID = make(map[string]int32, nNew)
 	}
 	m.ids = append(m.ids, ids...)
+	m.titleLower = slices.Grow(m.titleLower, nNew)
+	for _, t := range titles {
+		m.titleLower = append(m.titleLower, strings.ToLower(t))
+	}
 	m.ts = append(m.ts, tss...)
 	m.has = append(m.has, make([]bool, nNew)...)
+	m.superseded = append(m.superseded, make([]bool, nNew)...)
+	docVecStart := len(m.docVec)
+	m.docVec = append(m.docVec, make([]int32, nNew)...)
+	for i := docVecStart; i < len(m.docVec); i++ {
+		m.docVec[i] = -1
+	}
 	for i, id := range ids {
 		m.docByID[id] = baseDoc + int32(i)
 	}
 
-	// Fetch tags in a flat scan (cold build) or batched IN lookup (incremental)
-	// instead of running a correlated subquery per entry.
-	docTags := make([][]string, nNew)
-	if cold {
-		trows, err := s.db.Query(`SELECT entry_id, tag FROM tags`)
-		if err != nil {
-			return err
-		}
-		for trows.Next() {
-			var id, tag string
-			if err := trows.Scan(&id, &tag); err != nil {
-				trows.Close()
-				return err
-			}
-			if doc, ok := m.docByID[id]; ok {
-				docTags[doc] = append(docTags[doc], tag)
-			}
-		}
-		trows.Close()
-		if err := trows.Err(); err != nil {
-			return err
-		}
-	} else {
-		for start := 0; start < nNew; start += 500 {
-			batch := ids[start:min(start+500, nNew)]
-			trows, err := s.db.Query(`SELECT entry_id, tag FROM tags WHERE entry_id IN (`+inMarks(len(batch))+`)`, anyStrings(batch)...)
-			if err != nil {
-				return err
-			}
-			for trows.Next() {
-				var id, tag string
-				if err := trows.Scan(&id, &tag); err != nil {
-					trows.Close()
-					return err
-				}
-				if doc, ok := m.docByID[id]; ok && doc >= baseDoc {
-					docTags[doc-baseDoc] = append(docTags[doc-baseDoc], tag)
-				}
-			}
-			trows.Close()
-			if err := trows.Err(); err != nil {
-				return err
-			}
-		}
+	docTags, err := m.loadFieldRows(s, `tags`, `tag`, cold, baseDoc, ids, nNew)
+	if err != nil {
+		return err
+	}
+	docFiles, err := m.loadFieldRows(s, `files`, `path`, cold, baseDoc, ids, nNew)
+	if err != nil {
+		return err
 	}
 
 	docs := make([]docTerms, nNew)
 	parallel(nNew, 256, func(lo, hi int) {
 		cache := make(map[string]string, 512)
-		buf := make([]string, 0, 256)
+		buf := make([]weightedTok, 0, 256)
 		for i := lo; i < hi; i++ {
 			buf = buf[:0]
-			buf = appendTokens(buf, titles[i], cache)
-			buf = appendTokens(buf, bodies[i], cache)
-			for _, tag := range docTags[i] {
-				buf = appendTokens(buf, tag, cache)
+			tw := int32(3)
+			if strings.HasPrefix(bodies[i], titles[i]) {
+				tw = 2 // avoid 4x counting words already in line 1 of body
 			}
-			docs[i] = packTerms(buf)
+			buf = appendTokens(buf, titles[i], tw, cache)
+			buf = appendTokens(buf, bodies[i], 1, cache)
+			for _, tag := range docTags[i] {
+				buf = appendTokens(buf, tag, 3, cache)
+			}
+			for _, path := range docFiles[i] {
+				buf = appendTokens(buf, path, 2, cache)
+			}
+			docs[i] = packWeightedTerms(buf)
 		}
 	})
 
@@ -183,7 +179,90 @@ func (m *memIndex) addSince(s *Store) error {
 	for i, n := range m.docLen {
 		m.norm[i] = float32(bm25k1 * (1 - bm25b + bm25b*float64(n)/avg))
 	}
+	if err := m.syncSuperseded(s); err != nil {
+		return err
+	}
 	return m.loadVecs(s)
+}
+
+func (m *memIndex) loadFieldRows(s *Store, table, col string, cold bool, baseDoc int32, ids []string, nNew int) ([][]string, error) {
+	out := make([][]string, nNew)
+	if cold {
+		rows, err := s.db.Query(`SELECT entry_id, ` + col + ` FROM ` + table)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id, val string
+			if err := rows.Scan(&id, &val); err != nil {
+				return nil, err
+			}
+			if doc, ok := m.docByID[id]; ok {
+				out[doc] = append(out[doc], val)
+			}
+		}
+		return out, rows.Err()
+	}
+	for start := 0; start < nNew; start += 500 {
+		batch := ids[start:min(start+500, nNew)]
+		rows, err := s.db.Query(`SELECT entry_id, `+col+` FROM `+table+` WHERE entry_id IN (`+inMarks(len(batch))+`)`, anyStrings(batch)...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, val string
+			if err := rows.Scan(&id, &val); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if doc, ok := m.docByID[id]; ok && doc >= baseDoc {
+				out[doc-baseDoc] = append(out[doc-baseDoc], val)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return out, nil
+}
+
+// syncSuperseded updates superseded flags whenever links_gen advances.
+func (m *memIndex) syncSuperseded(s *Store) error {
+	var gen int64
+	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'links_gen'`).Scan(&gen); err != nil {
+		return err
+	}
+	if gen == m.linksGen && len(m.superseded) == len(m.ids) {
+		return nil
+	}
+	if cap(m.superseded) < len(m.ids) {
+		m.superseded = make([]bool, len(m.ids))
+	} else {
+		m.superseded = m.superseded[:len(m.ids)]
+		clear(m.superseded)
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT dst FROM links WHERE type = 'supersedes'`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dst string
+		if err := rows.Scan(&dst); err != nil {
+			return err
+		}
+		if doc, ok := m.docByID[dst]; ok {
+			m.superseded[doc] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	m.linksGen = gen
+	return nil
 }
 
 // loadVecs reads stored vectors for entries that have none yet. On a cold
@@ -254,6 +333,7 @@ func (m *memIndex) scanVecs(rows *sql.Rows, hint int) error {
 			grown = true
 		}
 		m.vecs, m.scale = appendInt8Bytes(m.vecs, m.scale, blob)
+		m.docVec[doc] = int32(len(m.vecDoc))
 		m.vecDoc = append(m.vecDoc, doc)
 		m.has[doc] = true
 	}
@@ -271,35 +351,43 @@ func (m *memIndex) missing() int {
 	return n
 }
 
-// docTerms are an entry's distinct terms with their counts, and its length.
+// docTerms are an entry's distinct terms with their weighted counts, and its length.
 type docTerms struct {
 	terms []string
 	tf    []int32
 	n     int32
 }
 
-// packTerms sorts buf in place and returns its distinct terms with counts.
-func packTerms(buf []string) docTerms {
+type weightedTok struct {
+	t string
+	w int32
+}
+
+// packWeightedTerms sorts buf by term in place, sums field weights per distinct
+// term, and records the unweighted token count in n.
+func packWeightedTerms(buf []weightedTok) docTerms {
 	d := docTerms{n: int32(len(buf))}
 	if len(buf) == 0 {
 		return d
 	}
-	slices.Sort(buf)
+	slices.SortFunc(buf, func(a, b weightedTok) int { return strings.Compare(a.t, b.t) })
 	uniq := 1
 	for i := 1; i < len(buf); i++ {
-		if buf[i] != buf[i-1] {
+		if buf[i].t != buf[i-1].t {
 			uniq++
 		}
 	}
 	d.terms = make([]string, 0, uniq)
 	d.tf = make([]int32, 0, uniq)
 	for i := 0; i < len(buf); {
+		sum := buf[i].w
 		j := i + 1
-		for j < len(buf) && buf[j] == buf[i] {
+		for j < len(buf) && buf[j].t == buf[i].t {
+			sum += buf[j].w
 			j++
 		}
-		d.terms = append(d.terms, buf[i])
-		d.tf = append(d.tf, int32(j-i))
+		d.terms = append(d.terms, buf[i].t)
+		d.tf = append(d.tf, sum)
 		i = j
 	}
 	return d
@@ -335,8 +423,9 @@ func (m *memIndex) current(s *Store) (bool, error) {
 }
 
 // appendTokens extracts lowercased, Porter-stemmed runs of letters and digits
-// from text into dst, using cache to avoid repeated lowercasing/stemming.
-func appendTokens(dst []string, text string, cache map[string]string) []string {
+// from text into dst with the given field weight, also indexing camelCase and
+// digit-boundary sub-tokens for ASCII identifiers.
+func appendTokens(dst []weightedTok, text string, weight int32, cache map[string]string) []weightedTok {
 	var low [64]byte
 	for i := 0; i < len(text); {
 		c := text[i]
@@ -363,7 +452,12 @@ func appendTokens(dst []string, text string, cache map[string]string) []string {
 					i += sz
 				}
 			}
-			dst = append(dst, stemCached(text[start:i], asciiOnly, &low, cache))
+			word := text[start:i]
+			full := stemCached(word, asciiOnly, &low, cache)
+			dst = append(dst, weightedTok{full, weight})
+			if asciiOnly {
+				dst = appendSubTokens(dst, word, full, weight, &low, cache)
+			}
 			continue
 		}
 		r, sz := utf8.DecodeRuneInString(text[i:])
@@ -387,9 +481,53 @@ func appendTokens(dst []string, text string, cache map[string]string) []string {
 				i += sz
 			}
 		}
-		dst = append(dst, stemCached(text[start:i], false, &low, cache))
+		dst = append(dst, weightedTok{stemCached(text[start:i], false, &low, cache), weight})
 	}
 	return dst
+}
+
+// appendSubTokens splits ASCII identifiers at camelCase, acronym (HTTPServer ->
+// HTTP + Server), and letter/digit boundaries so multi-word queries match
+// code identifiers without splitting queries.
+func appendSubTokens(dst []weightedTok, word, full string, weight int32, low *[64]byte, cache map[string]string) []weightedTok {
+	forEachSubSplit(word, func(seg string) {
+		if len(seg) < 2 {
+			return
+		}
+		t := stemCached(seg, true, low, cache)
+		if t == full || stopwords[t] {
+			return
+		}
+		dst = append(dst, weightedTok{t, weight})
+	})
+	return dst
+}
+
+// forEachSubSplit calls fn with each camelCase, acronym, or digit-boundary
+// segment of an ASCII word when at least one internal boundary exists.
+func forEachSubSplit(word string, fn func(seg string)) {
+	if len(word) < 3 {
+		return
+	}
+	isUpper := func(b byte) bool { return b >= 'A' && b <= 'Z' }
+	isLower := func(b byte) bool { return b >= 'a' && b <= 'z' }
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	start := 0
+	emitted := false
+	for i := 1; i < len(word); i++ {
+		prev, cur := word[i-1], word[i]
+		split := (isLower(prev) && isUpper(cur)) ||
+			(isDigit(prev) != isDigit(cur)) ||
+			(isUpper(prev) && isUpper(cur) && i+1 < len(word) && isLower(word[i+1]))
+		if split {
+			emitted = true
+			fn(word[start:i])
+			start = i
+		}
+	}
+	if emitted {
+		fn(word[start:])
+	}
 }
 
 func isASCIIWord(b byte) bool {
@@ -474,7 +612,7 @@ func queryTerms(q string) []string {
 	return terms
 }
 
-// rank fuses BM25 keyword ranks with vector ranks (reciprocal rank fusion)
+// rank fuses BM25F keyword ranks with vector ranks (reciprocal rank fusion)
 // and returns every candidate, best first, without loading any entry.
 // qvec may be nil: then only keywords are used. only, when not nil, holds
 // the entries a filter allows.
@@ -483,83 +621,214 @@ func queryTerms(q string) []string {
 // happen": keyword candidates are then taken in date order, with all terms
 // required if any entry has them all.
 func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order string) []candidate {
-	byDoc := map[int32]*candidate{}
-	get := func(doc int32) *candidate {
-		c := byDoc[doc]
-		if c == nil {
-			c = &candidate{id: m.ids[doc]}
-			byDoc[doc] = c
-		}
-		return c
+	nDocs := len(m.ids)
+	if nDocs == 0 || (only != nil && len(only) == 0) {
+		return nil
 	}
-	allowed := func(doc int) bool { return only == nil || only[m.ids[doc]] }
+
+	sc := rankPool.Get().(*rankScratch)
+	defer rankPool.Put(sc)
+	if cap(sc.scores) < nDocs {
+		sc.scores = make([]float32, nDocs)
+		sc.matched = make([]uint16, nDocs)
+		sc.sims = make([]float32, nDocs)
+		sc.allow = make([]bool, nDocs)
+		sc.prefSeen = make([]uint16, nDocs)
+	} else {
+		sc.scores = sc.scores[:nDocs]
+		sc.matched = sc.matched[:nDocs]
+		sc.sims = sc.sims[:nDocs]
+		sc.allow = sc.allow[:nDocs]
+		sc.prefSeen = sc.prefSeen[:nDocs]
+		clear(sc.scores)
+		clear(sc.matched)
+	}
+
+	var allow []bool
+	var allowDocs []int32
+	if only != nil {
+		allow = sc.allow
+		clear(allow)
+		allowDocs = sc.allowDocs[:0]
+		for id := range only {
+			if doc, ok := m.docByID[id]; ok {
+				if !allow[doc] {
+					allow[doc] = true
+					allowDocs = append(allowDocs, doc)
+				}
+			}
+		}
+		sc.allowDocs = allowDocs
+		if len(allowDocs) == 0 {
+			return nil
+		}
+	}
+
+	cands := make([]candidate, 0, kwCandidates+vecCandidates)
+	candDocs := make([]int32, 0, kwCandidates+vecCandidates)
+	get := func(doc int32) int {
+		for i, d := range candDocs {
+			if d == doc {
+				return i
+			}
+		}
+		candDocs = append(candDocs, doc)
+		cands = append(cands, candidate{id: m.ids[doc]})
+		return len(cands) - 1
+	}
 
 	terms := queryTerms(q)
-	if len(terms) > 0 && len(m.ids) > 0 {
-		n := float64(len(m.ids))
-		scores := make([]float32, len(m.ids))
-		matched := make([]uint16, len(m.ids))
-		for _, t := range terms {
+	if len(terms) > 0 {
+		n := float64(nDocs)
+		scores, matched := sc.scores, sc.matched
+		prefCleared := false
+		rare := false
+		for ti, t := range terms {
 			ps := m.postings[t]
-			if len(ps) == 0 {
+			if len(ps) > 0 {
+				if float64(len(ps)) <= max(1, rareShare*n) {
+					rare = true
+				}
+				idf := float32(math.Log((n-float64(len(ps))+0.5)/(float64(len(ps))+0.5) + 1))
+				w := idf * (bm25k1 + 1)
+				for _, p := range ps {
+					if allow != nil && !allow[p.doc] {
+						continue
+					}
+					tf := float32(p.tf)
+					scores[p.doc] += w * tf / (tf + m.norm[p.doc])
+					matched[p.doc]++
+				}
 				continue
 			}
-			idf := float32(math.Log((n-float64(len(ps))+0.5)/(float64(len(ps))+0.5) + 1))
-			w := idf * (bm25k1 + 1)
-			for _, p := range ps {
-				if !allowed(int(p.doc)) {
+			if len(t) < 4 {
+				continue
+			}
+			// Prefix fallback for partial/abbreviated terms when exact lookup misses.
+			if !prefCleared {
+				clear(sc.prefSeen)
+				prefCleared = true
+			}
+			stamp := uint16(ti + 1)
+			hits := 0
+			totalDF := 0
+			for k, pps := range m.postings {
+				if !strings.HasPrefix(k, t) {
 					continue
 				}
-				tf := float32(p.tf)
-				scores[p.doc] += w * tf / (tf + m.norm[p.doc])
-				matched[p.doc]++
+				totalDF += len(pps)
+				idf := float32(math.Log((n-float64(len(pps))+0.5)/(float64(len(pps))+0.5) + 1))
+				w := 0.7 * idf * (bm25k1 + 1)
+				for _, p := range pps {
+					if allow != nil && !allow[p.doc] {
+						continue
+					}
+					tf := float32(p.tf)
+					scores[p.doc] += w * tf / (tf + m.norm[p.doc])
+					if sc.prefSeen[p.doc] != stamp {
+						sc.prefSeen[p.doc] = stamp
+						matched[p.doc]++
+					}
+				}
+				hits++
+				if hits >= 16 {
+					break
+				}
+			}
+			if totalDF > 0 && float64(totalDF) <= max(1, rareShare*n) {
+				rare = true
 			}
 		}
 		var top []int32
 		if order == "" {
-			top = topK(scores, kwCandidates)
+			if allow != nil && len(allowDocs) < nDocs/4 {
+				top = topKDocs(scores, allowDocs, kwCandidates)
+			} else {
+				top = topK(scores, kwCandidates)
+			}
 		} else {
-			top = m.byDate(matched, len(terms), order == "oldest")
+			top = m.byDate(matched, len(terms), order == "oldest", allowDocs)
 		}
 		for rank, doc := range top {
-			c := get(doc)
-			c.score += 1.0 / float64(rrfK+rank+1)
-			c.via = append(c.via, "keyword")
-		}
-		// Every term present, one of them rare: strong evidence alone (an
-		// identifier). Common words together ("need", "restart") are not.
-		rare := false
-		for _, t := range terms {
-			if df := len(m.postings[t]); df > 0 && float64(df) <= max(1, rareShare*n) {
-				rare = true
-			}
-		}
-		for _, doc := range top {
+			ci := get(doc)
+			cands[ci].score += 1.0 / float64(rrfK+rank+1)
+			cands[ci].via = append(cands[ci].via, "keyword")
 			if rare && order == "" && int(matched[doc]) == len(terms) {
-				get(doc).allTerms = true
+				cands[ci].allTerms = true
 			}
 		}
 	}
 
-	if qvec != nil && len(m.ids) > 0 && len(qvec) == m.dim {
-		sims := m.similarities(qvec)
-		for doc := range sims {
-			if !allowed(doc) {
-				sims[doc] = 0
+	if qvec != nil && len(qvec) == m.dim && len(m.vecDoc) > 0 {
+		if allow != nil && len(allowDocs) < len(m.vecDoc)/4 {
+			// Sparse filter: compute dot8 only for allowed entries instead of
+			// scanning every vector in the index.
+			var q8buf [512]int8
+			q8, qScale := quantizeQuery(q8buf[:0], qvec)
+			dim := m.dim
+			var hbuf [vecCandidates]scored
+			h := hbuf[:0]
+			for _, doc := range allowDocs {
+				row := m.docVec[doc]
+				if row < 0 {
+					continue
+				}
+				sim := qScale * m.scale[row] * float32(dot8(q8, m.vecs[int(row)*dim:(int(row)+1)*dim]))
+				if sim <= 0 {
+					continue
+				}
+				if len(h) < vecCandidates {
+					h = heapPush(h, scored{doc, sim})
+				} else if sim > h[0].v {
+					h[0] = scored{doc, sim}
+					siftDown(h, 0)
+				}
 			}
-		}
-		for rank, doc := range topK(sims, vecCandidates) {
-			c := get(doc)
-			c.score += 1.0 / float64(rrfK+rank+1)
-			c.via = append(c.via, "vector")
-			c.sim = sims[doc]
+			var orderBuf [vecCandidates]scored
+			top := sortPopped(h, orderBuf[:len(h)])
+			for rank, s := range top {
+				ci := get(s.i)
+				cands[ci].score += 1.0 / float64(rrfK+rank+1)
+				cands[ci].via = append(cands[ci].via, "vector")
+				cands[ci].sim = s.v
+			}
+		} else {
+			clear(sc.sims)
+			m.similaritiesInto(sc.sims, qvec, allow)
+			for rank, doc := range topK(sc.sims, vecCandidates) {
+				ci := get(doc)
+				cands[ci].score += 1.0 / float64(rrfK+rank+1)
+				cands[ci].via = append(cands[ci].via, "vector")
+				cands[ci].sim = sc.sims[doc]
+			}
 		}
 	}
 
-	cands := make([]candidate, 0, len(byDoc))
-	for _, c := range byDoc {
-		cands = append(cands, *c)
+	if order == "" && len(cands) > 0 {
+		if len(terms) >= 2 && len(terms) <= 6 {
+			if qLow := strings.TrimSpace(strings.ToLower(q)); qLow != "" {
+				for i, doc := range candDocs {
+					if strings.Contains(m.titleLower[doc], qLow) {
+						cands[i].score += 0.008
+					}
+				}
+			}
+		}
+		if len(terms) >= 2 {
+			matched := sc.matched
+			for i, doc := range candDocs {
+				if int(matched[doc]) == len(terms) {
+					cands[i].score += 0.003
+				}
+			}
+		}
+		for i, doc := range candDocs {
+			if int(doc) < len(m.superseded) && m.superseded[doc] {
+				cands[i].score *= 0.65
+			}
+		}
 	}
+
 	sort.Slice(cands, func(i, j int) bool {
 		if cands[i].score != cands[j].score {
 			return cands[i].score > cands[j].score
@@ -572,14 +841,26 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 // byDate is the keyword candidates in date order: the entries with every
 // query term if any has them all, else those with any, newest first or
 // oldest first.
-func (m *memIndex) byDate(matched []uint16, terms int, oldest bool) []int32 {
+func (m *memIndex) byDate(matched []uint16, terms int, oldest bool, allowDocs []int32) []int32 {
 	var all, some []int32
-	for doc, n := range matched {
-		if int(n) == terms {
-			all = append(all, int32(doc))
+	if allowDocs != nil {
+		for _, doc := range allowDocs {
+			n := matched[doc]
+			if int(n) == terms {
+				all = append(all, doc)
+			}
+			if n > 0 {
+				some = append(some, doc)
+			}
 		}
-		if n > 0 {
-			some = append(some, int32(doc))
+	} else {
+		for doc, n := range matched {
+			if int(n) == terms {
+				all = append(all, int32(doc))
+			}
+			if n > 0 {
+				some = append(some, int32(doc))
+			}
 		}
 	}
 	if len(all) > 0 {
@@ -595,28 +876,34 @@ func (m *memIndex) byDate(matched []uint16, terms int, oldest bool) []int32 {
 	return some[:min(len(some), kwCandidates)]
 }
 
-// similarities is each entry's cosine with q. The dot products are split
-// across the cores: 20,000 x 384 is 8 million multiplications.
+// similarities is each entry's cosine with q.
 func (m *memIndex) similarities(q []float32) []float32 {
 	sims := make([]float32, len(m.ids))
+	m.similaritiesInto(sims, q, nil)
+	return sims
+}
+
+// similaritiesInto fills sims with each entry's cosine with q, skipping entries
+// excluded by allow when non-nil.
+func (m *memIndex) similaritiesInto(sims, q []float32, allow []bool) {
 	if m.dim == 0 || len(m.vecDoc) == 0 {
-		return sims
+		return
 	}
-	q8, qs := appendInt8(nil, nil, q)
-	qScale := qs[0]
+	var q8buf [512]int8
+	q8, qScale := quantizeQuery(q8buf[:0], q)
 	dim := m.dim
 	parallel(len(m.vecDoc), 256, func(lo, hi int) {
 		for i := lo; i < hi; i++ {
 			doc := m.vecDoc[i]
+			if allow != nil && !allow[doc] {
+				continue
+			}
 			sims[doc] = qScale * m.scale[i] * float32(dot8(q8, m.vecs[i*dim:(i+1)*dim]))
 		}
 	})
-	return sims
 }
 
-// appendInt8 appends v as int8 with its own scale: the largest component
-// maps to ±127.
-func appendInt8(dst []int8, scales []float32, v []float32) ([]int8, []float32) {
+func quantizeQuery(dst []int8, v []float32) ([]int8, float32) {
 	var top float32
 	for _, x := range v {
 		top = max(top, x, -x)
@@ -628,7 +915,7 @@ func appendInt8(dst []int8, scales []float32, v []float32) ([]int8, []float32) {
 	for _, x := range v {
 		dst = append(dst, int8(math.Round(float64(x*k))))
 	}
-	return dst, append(scales, top/127)
+	return dst, top / 127
 }
 
 // appendInt8Bytes quantizes little-endian float32 bytes directly to int8
@@ -673,68 +960,195 @@ func dot8(a, b []int8) int32 {
 	return s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7
 }
 
-// topK returns the indexes of the k largest positive values, largest first.
-func topK(vals []float32, k int) []int32 {
-	h := make(minHeap, 0, k)
-	for i, v := range vals {
-		if v <= 0 {
-			continue
-		}
-		if len(h) < k {
-			heap.Push(&h, scored{int32(i), v})
-		} else if v > h[0].v {
-			h[0] = scored{int32(i), v}
-			heap.Fix(&h, 0)
-		}
-	}
-	out := make([]int32, len(h))
-	for i := len(h) - 1; i >= 0; i-- {
-		out[i] = heap.Pop(&h).(scored).i
-	}
-	return out
-}
-
 type scored struct {
 	i int32
 	v float32
 }
 
-type minHeap []scored
+// topK returns the indexes of the k largest positive values, largest first.
+func topK(vals []float32, k int) []int32 {
+	if k <= 0 {
+		return nil
+	}
+	var stack [32]scored
+	h := stack[:0]
+	if k > len(stack) {
+		h = make([]scored, 0, k)
+	}
+	for i, v := range vals {
+		if v <= 0 {
+			continue
+		}
+		if len(h) < k {
+			h = heapPush(h, scored{int32(i), v})
+		} else if v > h[0].v {
+			h[0] = scored{int32(i), v}
+			siftDown(h, 0)
+		}
+	}
+	out := make([]int32, len(h))
+	for i := len(h) - 1; i >= 0; i-- {
+		out[i] = h[0].i
+		last := h[len(h)-1]
+		h = h[:len(h)-1]
+		if len(h) > 0 {
+			h[0] = last
+			siftDown(h, 0)
+		}
+	}
+	return out
+}
 
-func (h minHeap) Len() int           { return len(h) }
-func (h minHeap) Less(i, j int) bool { return h[i].v < h[j].v }
-func (h minHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-func (h *minHeap) Push(x any)        { *h = append(*h, x.(scored)) }
-func (h *minHeap) Pop() any {
-	old := *h
-	x := old[len(old)-1]
-	*h = old[:len(old)-1]
-	return x
+func topKDocs(vals []float32, docs []int32, k int) []int32 {
+	if k <= 0 || len(docs) == 0 {
+		return nil
+	}
+	var stack [32]scored
+	h := stack[:0]
+	if k > len(stack) {
+		h = make([]scored, 0, k)
+	}
+	for _, doc := range docs {
+		v := vals[doc]
+		if v <= 0 {
+			continue
+		}
+		if len(h) < k {
+			h = heapPush(h, scored{doc, v})
+		} else if v > h[0].v {
+			h[0] = scored{doc, v}
+			siftDown(h, 0)
+		}
+	}
+	out := make([]int32, len(h))
+	for i := len(h) - 1; i >= 0; i-- {
+		out[i] = h[0].i
+		last := h[len(h)-1]
+		h = h[:len(h)-1]
+		if len(h) > 0 {
+			h[0] = last
+			siftDown(h, 0)
+		}
+	}
+	return out
+}
+
+func sortPopped(h, dst []scored) []scored {
+	for i := len(h) - 1; i >= 0; i-- {
+		dst[i] = h[0]
+		last := h[len(h)-1]
+		h = h[:len(h)-1]
+		if len(h) > 0 {
+			h[0] = last
+			siftDown(h, 0)
+		}
+	}
+	return dst
+}
+
+func heapPush(h []scored, x scored) []scored {
+	h = append(h, x)
+	i := len(h) - 1
+	for i > 0 {
+		p := (i - 1) / 2
+		if h[p].v <= h[i].v {
+			break
+		}
+		h[p], h[i] = h[i], h[p]
+		i = p
+	}
+	return h
+}
+
+func siftDown(h []scored, i int) {
+	n := len(h)
+	for {
+		l := 2*i + 1
+		if l >= n {
+			break
+		}
+		c := l
+		if r := l + 1; r < n && h[r].v < h[l].v {
+			c = r
+		}
+		if h[i].v <= h[c].v {
+			break
+		}
+		h[i], h[c] = h[c], h[i]
+		i = c
+	}
+}
+
+// textMatchesTerms reports whether text contains any stemmed term in want,
+// including camelCase/acronym/digit sub-tokens of ASCII identifiers.
+func textMatchesTerms(text string, want map[string]bool) bool {
+	matched := false
+	checkWord := func(w string) {
+		if matched {
+			return
+		}
+		lw := strings.ToLower(w)
+		if want[stem(lw)] {
+			matched = true
+			return
+		}
+		asciiOnly := true
+		for i := 0; i < len(w); i++ {
+			if w[i] >= utf8.RuneSelf {
+				asciiOnly = false
+				break
+			}
+		}
+		if asciiOnly {
+			forEachSubSplit(w, func(seg string) {
+				if len(seg) >= 2 && want[stem(strings.ToLower(seg))] {
+					matched = true
+				}
+			})
+		}
+	}
+	start := -1
+	for i, r := range text {
+		word := unicode.IsLetter(r) || unicode.IsDigit(r)
+		if word && start < 0 {
+			start = i
+		}
+		if !word && start >= 0 {
+			checkWord(text[start:i])
+			if matched {
+				return true
+			}
+			start = -1
+		}
+	}
+	if start >= 0 {
+		checkWord(text[start:])
+	}
+	return matched
 }
 
 // snippet marks the first query term in body, with a few words around it:
 // "…the [token] refresh raced…".
 func snippet(body string, terms []string) string {
+	if len(terms) == 0 {
+		return ""
+	}
 	words := strings.Fields(body)
-	want := map[string]bool{}
+	want := make(map[string]bool, len(terms))
 	for _, t := range terms {
 		want[t] = true
 	}
 	for i, w := range words {
-		var hit bool
-		eachTerm(w, func(t string) { hit = hit || want[t] })
-		if !hit {
+		if !textMatchesTerms(w, want) {
 			continue
 		}
 		from, to := max(0, i-6), min(len(words), i+10)
 		out := make([]string, 0, to-from)
 		for j := from; j < to; j++ {
 			x := words[j]
-			eachTerm(x, func(t string) {
-				if want[t] && !strings.HasPrefix(x, "[") {
-					x = "[" + x + "]"
-				}
-			})
+			if textMatchesTerms(x, want) && !strings.HasPrefix(x, "[") {
+				x = "[" + x + "]"
+			}
 			out = append(out, x)
 		}
 		s := strings.Join(out, " ")

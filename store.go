@@ -73,14 +73,25 @@ var schema = []string{
 		PRIMARY KEY (entry_id, embedder)
 	)`,
 	// deleted_gen increments on every DELETE from entries so jrnl serve can
-	// detect deletes in O(1) without scanning all entry bodies.
+	// detect deletes in O(1) without scanning all entry bodies; links_gen
+	// increments on link mutations so superseded status stays current.
 	`CREATE TABLE IF NOT EXISTS meta (
 		k TEXT PRIMARY KEY,
 		v INTEGER NOT NULL
 	)`,
 	`INSERT OR IGNORE INTO meta VALUES ('deleted_gen', 0)`,
+	`INSERT OR IGNORE INTO meta VALUES ('links_gen', 0)`,
 	`CREATE TRIGGER IF NOT EXISTS entries_after_delete AFTER DELETE ON entries BEGIN
 		UPDATE meta SET v = v + 1 WHERE k = 'deleted_gen';
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS links_after_insert AFTER INSERT ON links BEGIN
+		UPDATE meta SET v = v + 1 WHERE k = 'links_gen';
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS links_after_delete AFTER DELETE ON links BEGIN
+		UPDATE meta SET v = v + 1 WHERE k = 'links_gen';
+	END`,
+	`CREATE TRIGGER IF NOT EXISTS links_after_update AFTER UPDATE ON links BEGIN
+		UPDATE meta SET v = v + 1 WHERE k = 'links_gen';
 	END`,
 }
 
