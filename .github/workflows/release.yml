@@ -25,8 +25,13 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
+            pre=""
+            case "$GITHUB_REF_NAME" in
+              *-*) pre="--prerelease" ;;
+            esac
             gh release create "$GITHUB_REF_NAME" dist/* \
               --title "$GITHUB_REF_NAME" \
+              $pre \
               --generate-notes
           fi
 

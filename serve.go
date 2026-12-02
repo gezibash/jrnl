@@ -632,23 +632,5 @@ func serverQuery(req query) (res queryResult, ok bool, err error) {
 // server against a development build. A binary replaces only an older
 // server, so two installed versions never take turns replacing each other.
 func older(a, b string) bool {
-	parse := func(v string) []int {
-		var n []int
-		for _, p := range strings.Split(strings.TrimPrefix(v, "v"), ".") {
-			i, err := strconv.Atoi(p)
-			if err != nil {
-				return nil
-			}
-			n = append(n, i)
-		}
-		return n
-	}
-	na, nb := parse(a), parse(b)
-	switch {
-	case nb == nil:
-		return false
-	case na == nil:
-		return true
-	}
-	return slices.Compare(na, nb) < 0
+	return compareVersion(a, b) < 0
 }

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -48,7 +49,13 @@ const usage = `jrnl — air-gapped per-project journal
   jrnl stats [filters]         counts by kind, tag and author
   jrnl reindex                 download the built-in embedding model (once) and embed pending entries
       --prune                  also delete vectors from older model revisions
-  jrnl backup                  consistent copy of the database
+  jrnl backup [--all]          consistent copy of this journal, or all under ~/.journal
+  jrnl restore [--list] [--yes] [BACKUP]  restore journal.db from a backup (default: newest)
+  jrnl update                  check GitHub releases and upgrade (main or beta channel)
+      --channel main|beta      release channel (persisted across updates)
+      --check                  check without installing
+      --yes                    skip confirmation prompt
+      --no-backup              skip automatic backup of ~/.journal/* before upgrading
   jrnl where                   print this project's journal directory
   jrnl doctor                  check the journal, built-in model and server
   jrnl serve [--background]    answer fast searches from memory over ~/.journal/.run/jrnl.sock (for agent hooks)
@@ -66,7 +73,8 @@ every command: --project P (default: from git remote, else directory name)
 
 jrnl runs completely offline with no API keys or config file. Search by meaning
 uses the built-in BAAI/bge-small-en-v1.5 model (downloaded once, 128 MB, via
-jrnl reindex or jrnl serve); keyword search works even without it.
+jrnl reindex or jrnl serve); keyword search works even without it. Set
+JRNL_NO_UPDATE_CHECK=1 to disable TTY update checks.
 `
 
 func main() {
@@ -76,7 +84,7 @@ func main() {
 	}
 	cmds := map[string]func([]string) error{
 		"add": cmdAdd, "show": cmdShow, "read": cmdShow, "open": cmdShow, "list": cmdList, "ls": cmdList, "search": cmdSearch,
-		"reindex": cmdReindex, "backup": cmdBackup, "where": cmdWhere,
+		"reindex": cmdReindex, "backup": cmdBackup, "restore": cmdRestore, "update": cmdUpdate, "where": cmdWhere,
 		"sessions": cmdSessions, "stats": cmdStats, "close": cmdClose, "reopen": cmdReopen, "link": cmdLink, "rm": cmdRm,
 		"doctor": cmdDoctor, "serve": cmdServe,
 	}
@@ -98,6 +106,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "jrnl:", err)
 		os.Exit(1)
 	}
+	maybeNotifyUpdate(name)
 }
 
 // version is set at release build time: -ldflags "-X main.version=1.0.0".
@@ -780,7 +789,15 @@ func cmdReindex(args []string) error {
 
 func cmdBackup(args []string) error {
 	fs, project := newFlags("backup")
+	all := fs.Bool("all", false, "")
 	if _, err := parse(fs, args); err != nil {
+		return err
+	}
+	if *all {
+		paths, err := BackupAll()
+		for _, p := range paths {
+			fmt.Println(p)
+		}
 		return err
 	}
 	s, _, err := open(*project, false)
@@ -793,6 +810,70 @@ func cmdBackup(args []string) error {
 		return err
 	}
 	fmt.Println(dst)
+	return nil
+}
+
+func cmdRestore(args []string) error {
+	fs, project := newFlags("restore")
+	list := fs.Bool("list", false, "")
+	yes := fs.Bool("yes", false, "")
+	pos, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	p := *project
+	if p == "" {
+		p = detectGit().project
+	}
+	if err := checkProject(p); err != nil {
+		return err
+	}
+	if *list {
+		baks, err := ListBackups(p)
+		if err != nil {
+			return err
+		}
+		if len(baks) == 0 {
+			fmt.Printf("no backups found for %s\n", p)
+			return nil
+		}
+		for _, b := range baks {
+			fmt.Printf("%-36s  schema v%d  %8d B  %s\n", b.Name, b.Schema, b.Size, b.ModTime.Local().Format("2006-01-02 15:04:05"))
+		}
+		return nil
+	}
+	if len(pos) > 1 {
+		return fmt.Errorf("restore: give at most one backup path or filename")
+	}
+	target := ""
+	label := "newest backup"
+	if len(pos) == 1 {
+		target = pos[0]
+		label = target
+	} else if baks, err := ListBackups(p); err == nil && len(baks) > 0 {
+		target = baks[0].Path
+		label = fmt.Sprintf("%s (schema v%d)", baks[0].Name, baks[0].Schema)
+	}
+	if !*yes {
+		fmt.Printf("Restore %s from %s? Current journal.db will be backed up first. [y/N] ", p, label)
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans := strings.TrimSpace(strings.ToLower(line))
+		if ans != "y" && ans != "yes" {
+			fmt.Println("cancelled")
+			return nil
+		}
+	}
+	safety, ver, err := Restore(p, target)
+	if err != nil {
+		return err
+	}
+	if safety != "" {
+		fmt.Printf("saved current database to %s\n", safety)
+	}
+	fmt.Printf("restored %s (schema v%d)\n", p, ver)
+	if ver < schemaVersion {
+		fmt.Fprintf(os.Stderr, "jrnl: note: schema is v%d; running v%s commands on %s will re-upgrade it\n", ver, strings.TrimPrefix(version, "v"), p)
+	}
 	return nil
 }
 
@@ -1140,6 +1221,8 @@ func cmdDoctor(args []string) error {
 		}
 	}
 	row("serve", ok, "searches from memory in milliseconds, for coding-agent hooks", how)
+	upOn, upWhat, upHow := updateStatus()
+	row("update", upOn, upWhat, upHow)
 	if waiting > 0 {
 		fmt.Println("\nRun `jrnl reindex` to embed entries saved before the model was downloaded.")
 	}

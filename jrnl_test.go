@@ -403,6 +403,225 @@ func TestUpgradeFromSchema6To7(t *testing.T) {
 			t.Errorf("obsolete table %s still exists after v6->v7 upgrade", gone)
 		}
 	}
+
+	baks, err := filepath.Glob(filepath.Join(dir, "backups", "pre-v7-from-v6-*.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(baks) != 1 {
+		t.Fatalf("want 1 pre-upgrade backup, got %d (%v)", len(baks), baks)
+	}
+	bakDB, err := sql.Open("sqlite", "file:"+baks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bakDB.Close()
+	var bakVer int
+	if err := bakDB.QueryRow(`PRAGMA user_version`).Scan(&bakVer); err != nil {
+		t.Fatal(err)
+	}
+	if bakVer != 6 {
+		t.Errorf("backup schema version = %d, want 6", bakVer)
+	}
+	var chunks int
+	if err := bakDB.QueryRow(`SELECT count(*) FROM chunks`).Scan(&chunks); err != nil || chunks != 3 {
+		t.Errorf("backup chunks = %d (%v), want 3", chunks, err)
+	}
+}
+
+func TestBackupAllPreservesOlderSchema(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("JRNL_HOME", home)
+
+	// Fresh creation and already-current reopen must not write pre-upgrade backups.
+	s, err := Open("fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Insert(Entry{
+		ID: newID(), TS: utc(time.Now()), Project: "fresh",
+		Author: "me", Kind: "note", Title: "hello", Body: "world",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	s2, err := Open("fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2.Close()
+	if baks, _ := filepath.Glob(filepath.Join(home, "fresh", "backups", "*")); len(baks) != 0 {
+		t.Fatalf("fresh open/reopen created unexpected backups: %v", baks)
+	}
+
+	// Legacy v6 database in another directory must stay on schema 6 after BackupAll.
+	legDir := filepath.Join(home, "legacy")
+	os.MkdirAll(legDir, 0o755)
+	legDB, err := sql.Open("sqlite", "file:"+filepath.Join(legDir, "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE entries (id TEXT PRIMARY KEY, ts TEXT NOT NULL, project TEXT NOT NULL, title TEXT NOT NULL)`,
+		`INSERT INTO entries VALUES ('01BBBBBBBBBBBBBBBBBBBBBBBB', '2026-11-18T10:00:00Z', 'legacy', 'Legacy note')`,
+		`PRAGMA user_version = 6`,
+	} {
+		if _, err := legDB.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	legDB.Close()
+
+	// Hidden dir (.run) and dir without journal.db must be ignored cleanly.
+	os.MkdirAll(filepath.Join(home, ".run"), 0o700)
+	os.MkdirAll(filepath.Join(home, "empty-dir"), 0o755)
+
+	paths, err := BackupAll()
+	if err != nil {
+		t.Fatalf("BackupAll: %v", err)
+	}
+	if len(paths) != 2 {
+		t.Fatalf("want 2 backups, got %d (%v)", len(paths), paths)
+	}
+	for _, p := range paths {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("missing backup %s: %v", p, err)
+		}
+	}
+
+	checkDB, err := sql.Open("sqlite", "file:"+filepath.Join(legDir, "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer checkDB.Close()
+	var ver int
+	if err := checkDB.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
+		t.Fatal(err)
+	}
+	if ver != 6 {
+		t.Errorf("BackupAll altered legacy schema version to %d, want 6", ver)
+	}
+}
+
+func TestRestoreFromPreUpgradeBackup(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("JRNL_HOME", home)
+	dir := filepath.Join(home, "test")
+	os.MkdirAll(dir, 0o755)
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE entries (id TEXT PRIMARY KEY, ts TEXT NOT NULL, project TEXT NOT NULL, session TEXT NOT NULL DEFAULT '',
+			author TEXT NOT NULL, kind TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', commit_sha TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL DEFAULT '', closed_at TEXT NOT NULL DEFAULT '', closed_by TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE tags (entry_id TEXT NOT NULL REFERENCES entries(id), tag TEXT NOT NULL, PRIMARY KEY (entry_id, tag))`,
+		`CREATE TABLE links (src TEXT NOT NULL REFERENCES entries(id), dst TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'relates', PRIMARY KEY (src, dst))`,
+		`CREATE TABLE files (entry_id TEXT NOT NULL REFERENCES entries(id), path TEXT NOT NULL, PRIMARY KEY (entry_id, path))`,
+		`CREATE TABLE chunks (id INTEGER PRIMARY KEY, entry_id TEXT NOT NULL REFERENCES entries(id), hash TEXT NOT NULL DEFAULT '', modality TEXT NOT NULL, error TEXT NOT NULL DEFAULT '')`,
+		`CREATE TABLE vectors (chunk_id INTEGER NOT NULL REFERENCES chunks(id), embedder TEXT NOT NULL, vec BLOB NOT NULL, PRIMARY KEY (chunk_id, embedder))`,
+		`INSERT INTO entries VALUES ('01AAAAAAAAAAAAAAAAAAAAAAAA', '2026-11-18T10:00:00Z', 'test', '', 'me', 'note', '', '', 'V6 entry', 'Before upgrade', '', '', '')`,
+		`PRAGMA user_version = 6`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	// Upgrade v6 -> v7 (creates pre-v7-from-v6-*.db), then write a v7 entry into live DB + WAL.
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Insert(Entry{
+		ID: newID(), TS: utc(time.Now()), Project: "test",
+		Author: "me", Kind: "note", Title: "V7 entry", Body: "After upgrade",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	safety, ver, err := Restore("test", "")
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if ver != 6 {
+		t.Errorf("restored schema = %d, want 6", ver)
+	}
+	if safety == "" {
+		t.Fatal("expected pre-restore safety backup path")
+	}
+
+	// Verify restored live DB is schema 6, healthy, and has original v6 table/rows without v7 entry.
+	live, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "journal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	var liveVer int
+	live.QueryRow(`PRAGMA user_version`).Scan(&liveVer)
+	if liveVer != 6 {
+		t.Errorf("live schema after restore = %d, want 6", liveVer)
+	}
+	var qc string
+	live.QueryRow(`PRAGMA quick_check`).Scan(&qc)
+	if qc != "ok" {
+		t.Errorf("live quick_check = %q, want ok", qc)
+	}
+	var count int
+	live.QueryRow(`SELECT count(*) FROM entries`).Scan(&count)
+	if count != 1 {
+		t.Errorf("live entries after restore = %d, want 1", count)
+	}
+
+	// Verify pre-restore safety backup holds the v7 DB with 2 entries.
+	safeDB, err := sql.Open("sqlite", "file:"+safety)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer safeDB.Close()
+	var safeVer, safeCount int
+	safeDB.QueryRow(`PRAGMA user_version`).Scan(&safeVer)
+	safeDB.QueryRow(`SELECT count(*) FROM entries`).Scan(&safeCount)
+	if safeVer != schemaVersion || safeCount != 2 {
+		t.Errorf("safety backup schema=%d entries=%d, want %d and 2", safeVer, safeCount, schemaVersion)
+	}
+}
+
+func TestRestoreRejectsCorruptBackup(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("JRNL_HOME", home)
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Insert(Entry{
+		ID: newID(), TS: utc(time.Now()), Project: "test",
+		Author: "me", Kind: "note", Title: "keep me", Body: "intact",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	badPath := filepath.Join(home, "corrupt.db")
+	if err := os.WriteFile(badPath, []byte("not a sqlite database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Restore("test", badPath); err == nil {
+		t.Fatal("expected Restore to reject corrupt backup")
+	}
+
+	s2, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	n, _, _, _, err := s2.Stats(Filter{})
+	if err != nil || n != 1 {
+		t.Fatalf("live db should remain intact with 1 entry, got %d (%v)", n, err)
+	}
 }
 
 func TestDoctorFindsMiseShim(t *testing.T) {

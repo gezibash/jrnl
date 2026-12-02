@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -141,17 +142,48 @@ func Open(project string) (*Store, error) {
 		ok = true
 		return s, nil
 	}
-	// Creation and upgrades run under the write lock, so two first runs don't
-	// race; the version is read again once the lock is held.
-	// Switching a new database to WAL can fail with SQLITE_BUSY at once,
-	// without waiting, while another process creates it (10 of 500 parallel
-	// first runs); those retry.
-	tx, err := db.Begin()
-	for i := 0; err != nil && strings.Contains(err.Error(), "SQLITE_BUSY") && i < 100; i++ {
-		time.Sleep(time.Duration(10+mrand.IntN(20)) * time.Millisecond)
-		tx, err = db.Begin()
-	}
+	// Creation and upgrades run under an exclusive file lock so concurrent
+	// openers serialize cleanly before pre-upgrade VACUUM INTO backups and
+	// schema transactions.
+	lockPath := filepath.Join(dir, ".upgrade.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return nil, fmt.Errorf("lock %s: %w", dir, err)
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	if err := retryBusy(func() error {
+		return db.QueryRow(`PRAGMA user_version`).Scan(&v)
+	}); err != nil {
+		return nil, fmt.Errorf("open %s: %w", dir, err)
+	}
+	if v > schemaVersion {
+		return nil, fmt.Errorf("%s was written by a newer jrnl (schema %d, this jrnl knows %d)", dir, v, schemaVersion)
+	}
+	if v == schemaVersion {
+		ok = true
+		return s, nil // another process upgraded it while this one waited
+	}
+	// Back up existing journals before any schema migration alters or drops
+	// tables. VACUUM INTO cannot run inside a transaction, so this happens
+	// before db.Begin() while .upgrade.lock is held.
+	if v > 0 && v < schemaVersion {
+		prefix := fmt.Sprintf("pre-v%d-from-v%d", schemaVersion, v)
+		if _, err := backupConn(db, dir, prefix); err != nil {
+			return nil, fmt.Errorf("backup before upgrade: %w", err)
+		}
+	}
+
+	var tx *sql.Tx
+	if err := retryBusy(func() error {
+		var berr error
+		tx, berr = db.Begin()
+		return berr
+	}); err != nil {
 		return nil, fmt.Errorf("open %s: %w", dir, err)
 	}
 	defer tx.Rollback()
@@ -163,7 +195,7 @@ func Open(project string) (*Store, error) {
 	}
 	if v == schemaVersion {
 		ok = true
-		return s, nil // another process upgraded it while this one waited
+		return s, nil
 	}
 	if v > 0 {
 		for _, c := range []struct{ table, col, def string }{
@@ -935,14 +967,257 @@ func (s *Store) SetVec(entryID string, v []float32, embedder string) error {
 	return err
 }
 
+func retryBusy(fn func() error) error {
+	err := fn()
+	for i := 0; err != nil && strings.Contains(err.Error(), "SQLITE_BUSY") && i < 100; i++ {
+		time.Sleep(time.Duration(10+mrand.IntN(20)) * time.Millisecond)
+		err = fn()
+	}
+	return err
+}
+
 func (s *Store) Backup() (string, error) {
-	dir := filepath.Join(s.dir, "backups")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	return backupConn(s.db, s.dir, "journal")
+}
+
+func backupConn(db *sql.DB, dir, prefix string) (string, error) {
+	bdir := filepath.Join(dir, "backups")
+	if err := os.MkdirAll(bdir, 0o755); err != nil {
 		return "", err
 	}
-	dst := filepath.Join(dir, "journal-"+time.Now().UTC().Format("20060102T150405Z")+".db")
-	_, err := s.db.Exec(`VACUUM INTO ?`, dst)
+	ts := time.Now().UTC().Format("20060102T150405Z")
+	dst := filepath.Join(bdir, prefix+"-"+ts+".db")
+	for n := 1; ; n++ {
+		if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		dst = filepath.Join(bdir, fmt.Sprintf("%s-%s-%d.db", prefix, ts, n))
+	}
+	_, err := db.Exec(`VACUUM INTO ?`, dst)
 	return dst, err
+}
+
+// BackupAll backs up every journal database under journalHome without invoking
+// Open(), so databases on older schema versions are preserved untouched.
+func BackupAll() ([]string, error) {
+	home := journalHome()
+	entries, err := os.ReadDir(home)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	var errs []error
+	for _, ent := range entries {
+		if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		dir := filepath.Join(home, ent.Name())
+		dbPath := filepath.Join(dir, "journal.db")
+		if _, err := os.Stat(dbPath); err != nil {
+			continue
+		}
+		db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(15000)")
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", ent.Name(), err))
+			continue
+		}
+		dst, berr := backupConn(db, dir, "journal")
+		cerr := db.Close()
+		if berr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", ent.Name(), berr))
+			continue
+		}
+		if cerr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", ent.Name(), cerr))
+			continue
+		}
+		paths = append(paths, dst)
+	}
+	return paths, errors.Join(errs...)
+}
+
+type BackupInfo struct {
+	Name    string
+	Path    string
+	Schema  int
+	Size    int64
+	ModTime time.Time
+}
+
+func validateBackupDB(dbPath string) (int, error) {
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	var qc string
+	if err := db.QueryRow(`PRAGMA quick_check`).Scan(&qc); err != nil {
+		return 0, fmt.Errorf("quick_check: %w", err)
+	}
+	if qc != "ok" {
+		return 0, fmt.Errorf("quick_check failed: %s", qc)
+	}
+	var ver int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
+		return 0, fmt.Errorf("user_version: %w", err)
+	}
+	if ver <= 0 {
+		return 0, fmt.Errorf("invalid schema version %d", ver)
+	}
+	var hasEntries int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='entries'`).Scan(&hasEntries); err != nil || hasEntries != 1 {
+		return 0, errors.New("missing entries table")
+	}
+	return ver, nil
+}
+
+// ListBackups returns valid-named backup databases for project, newest first,
+// probing each schema version read-only without modifying it.
+func ListBackups(project string) ([]BackupInfo, error) {
+	bdir := filepath.Join(journalHome(), project, "backups")
+	ents, err := os.ReadDir(bdir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []BackupInfo
+	for _, ent := range ents {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".db") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil {
+			continue
+		}
+		p := filepath.Join(bdir, ent.Name())
+		ver, _ := validateBackupDB(p)
+		out = append(out, BackupInfo{
+			Name:    ent.Name(),
+			Path:    p,
+			Schema:  ver,
+			Size:    info.Size(),
+			ModTime: info.ModTime(),
+		})
+	}
+	slices.SortFunc(out, func(a, b BackupInfo) int {
+		if a.ModTime.After(b.ModTime) {
+			return -1
+		}
+		if a.ModTime.Before(b.ModTime) {
+			return 1
+		}
+		return strings.Compare(b.Name, a.Name)
+	})
+	return out, nil
+}
+
+// Restore replaces a project's live journal.db with a validated backup copy
+// after saving a safety snapshot of the current database. It does not invoke
+// Open(), so restoring an older-schema backup leaves its schema version intact.
+func Restore(project, backupPath string) (safetyBackup string, schemaVer int, err error) {
+	dir := filepath.Join(journalHome(), project)
+	if backupPath == "" {
+		list, err := ListBackups(project)
+		if err != nil {
+			return "", 0, err
+		}
+		if len(list) == 0 {
+			return "", 0, fmt.Errorf("no backups found for %s", project)
+		}
+		backupPath = list[0].Path
+	} else if _, statErr := os.Stat(backupPath); statErr != nil && !strings.ContainsRune(backupPath, filepath.Separator) && !strings.ContainsRune(backupPath, '/') {
+		backupPath = filepath.Join(dir, "backups", backupPath)
+	}
+
+	st, err := os.Stat(backupPath)
+	if err != nil {
+		return "", 0, err
+	}
+	if st.IsDir() {
+		return "", 0, fmt.Errorf("%s is a directory", backupPath)
+	}
+	schemaVer, err = validateBackupDB(backupPath)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid backup %s: %w", backupPath, err)
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", 0, err
+	}
+	lockFile, err := os.OpenFile(filepath.Join(dir, ".upgrade.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", 0, err
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return "", 0, err
+	}
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+
+	sock := socketPath()
+	if _, _, ok := runningServer(sock); ok {
+		_ = quitServer(sock, filepath.Join(filepath.Dir(sock), "jrnl.lock"))
+	}
+
+	livePath := filepath.Join(dir, "journal.db")
+	if _, statErr := os.Stat(livePath); statErr == nil {
+		curDB, err := sql.Open("sqlite", "file:"+livePath+"?_pragma=busy_timeout(15000)")
+		if err != nil {
+			return "", 0, fmt.Errorf("open live db for safety backup: %w", err)
+		}
+		safetyBackup, err = backupConn(curDB, dir, "pre-restore")
+		_ = curDB.Close()
+		if err != nil {
+			return "", 0, fmt.Errorf("safety backup failed, restore aborted: %w", err)
+		}
+	}
+
+	staged := filepath.Join(dir, fmt.Sprintf(".journal-restore-%d.db", time.Now().UnixNano()))
+	srcDB, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro&_pragma=busy_timeout(15000)")
+	if err != nil {
+		return safetyBackup, 0, err
+	}
+	_, vacErr := srcDB.Exec(`VACUUM INTO ?`, staged)
+	_ = srcDB.Close()
+	if vacErr != nil {
+		os.Remove(staged)
+		return safetyBackup, 0, fmt.Errorf("stage restore db: %w", vacErr)
+	}
+
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(livePath + suffix)
+	}
+	rollbackLive := func() {
+		if safetyBackup == "" {
+			return
+		}
+		for _, suffix := range []string{"-wal", "-shm"} {
+			_ = os.Remove(livePath + suffix)
+		}
+		rbDB, rerr := sql.Open("sqlite", "file:"+safetyBackup+"?mode=ro&_pragma=busy_timeout(5000)")
+		if rerr != nil {
+			return
+		}
+		_, _ = rbDB.Exec(`VACUUM INTO ?`, livePath)
+		_ = rbDB.Close()
+	}
+
+	if err := os.Rename(staged, livePath); err != nil {
+		os.Remove(staged)
+		rollbackLive()
+		return safetyBackup, 0, fmt.Errorf("swap live db: %w", err)
+	}
+	if _, err := validateBackupDB(livePath); err != nil {
+		_ = os.Remove(livePath)
+		rollbackLive()
+		return safetyBackup, 0, fmt.Errorf("post-restore verification failed (rolled back): %w", err)
+	}
+	return safetyBackup, schemaVer, nil
 }
 
 func encodeVec(v []float32) any {

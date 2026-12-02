@@ -58,9 +58,22 @@ in pure Go; `jrnl reindex` (or the first `jrnl serve`) downloads it once
 directory for fully offline provisioning). After that, `jrnl` makes zero
 network calls.
 
-`jrnl doctor` checks the journal, the built-in model, mise shims and
-`jrnl serve`. `jrnl reindex --prune` deletes vectors left by older model
-revisions.
+`jrnl doctor` checks the journal, the built-in model, mise shims,
+`jrnl serve`, and update status. `jrnl reindex --prune` deletes vectors left
+by older model revisions.
+
+Before any schema upgrade, `jrnl` automatically writes a consistent snapshot
+of that project's database to `~/.journal/<project>/backups/pre-v<new>-from-v<old>-*.db`
+via `VACUUM INTO`. Use `jrnl backup` for one project, `jrnl backup --all`
+to back up every database under `~/.journal/*`, and `jrnl restore [--list] [BACKUP]`
+to roll back a database safely (saving a `pre-restore-*.db` copy first).
+
+On interactive terminals, `jrnl` checks GitHub releases once every 24 hours in
+the background and prints a non-blocking notice when a newer release exists.
+Run `jrnl update` to back up all journals under `~/.journal/*` and upgrade, or
+`jrnl update --channel beta` to opt into prereleases (`JRNL_NO_UPDATE_CHECK=1`
+disables update checks). Standalone binary updates run a `version` smoke test
+before and after swapping and roll back automatically if verification fails.
 
 On a real 159-entry journal (2026-11-22), with 27 reworded questions and 18
 unrelated ones, `jrnl serve` with the built-in model shows the answer for 25
