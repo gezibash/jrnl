@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -272,5 +273,73 @@ func TestUpdateNotice(t *testing.T) {
 	}
 	if msg := formatUpdateNotice("5.0.0", channelBeta, st); msg != "" {
 		t.Errorf("expected empty notice on channel mismatch, got %q", msg)
+	}
+}
+
+func TestResolveUpdatedBinary(t *testing.T) {
+	if got := resolveUpdatedBinary(installBinary, "/usr/local/bin/jrnl", "/Users/zim/.local/bin/jrnl"); got != "/Users/zim/.local/bin/jrnl" {
+		t.Errorf("installBinary = %q, want realExe", got)
+	}
+	if got := resolveUpdatedBinary(installHomebrew, "/opt/homebrew/bin/jrnl", "/opt/homebrew/Cellar/jrnl/5.0.0/bin/jrnl"); got != "/opt/homebrew/bin/jrnl" {
+		t.Errorf("installHomebrew = %q, want stable symlink", got)
+	}
+}
+
+func TestRestartServerAfterUpdate(t *testing.T) {
+	origStart := startServeCmdFn
+	t.Cleanup(func() { startServeCmdFn = origStart })
+
+	var startedBin string
+	startServeCmdFn = func(bin string) error {
+		startedBin = bin
+		return nil
+	}
+
+	// Case 1: no server running -> do not start one.
+	idleSock := filepath.Join(t.TempDir(), "jrnl.sock")
+	restarted, err := restartServerAfterUpdate(idleSock, "/path/to/new/jrnl")
+	if err != nil {
+		t.Fatalf("idle restartServerAfterUpdate: %v", err)
+	}
+	if restarted || startedBin != "" {
+		t.Fatalf("expected no restart when server is not running (restarted=%v, bin=%q)", restarted, startedBin)
+	}
+
+	// Case 2: server running -> posts /quit and starts new binary.
+	runDir := t.TempDir()
+	sock := filepath.Join(runDir, "jrnl.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	quitCh := make(chan struct{})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintln(w, "jrnl 5.0.0 bge-small-en-v1.5")
+	})
+	mux.HandleFunc("/quit", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		close(quitCh)
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	restarted, err = restartServerAfterUpdate(sock, "/path/to/new/jrnl")
+	if err != nil {
+		t.Fatalf("running restartServerAfterUpdate: %v", err)
+	}
+	select {
+	case <-quitCh:
+	default:
+		t.Fatal("expected /quit to be called on old server")
+	}
+	if !restarted {
+		t.Fatal("expected restarted=true when server was running")
+	}
+	if startedBin != "/path/to/new/jrnl" {
+		t.Fatalf("started binary = %q, want /path/to/new/jrnl", startedBin)
 	}
 }

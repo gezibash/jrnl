@@ -475,13 +475,67 @@ func cmdUpdate(args []string) error {
 	}
 
 	sock := socketPath()
-	if _, _, ok := runningServer(sock); ok {
-		if r, err := socketClient(sock).Post("http://jrnl/quit", "", nil); err == nil {
-			r.Body.Close()
-		}
+	newBin := resolveUpdatedBinary(method, exe, realExe)
+	restarted, rerr := restartServerAfterUpdate(sock, newBin)
+	if rerr != nil {
+		fmt.Fprintf(os.Stderr, "jrnl: warning: could not restart jrnl serve: %v\n", rerr)
+	} else if restarted {
+		fmt.Println("restarted jrnl serve")
 	}
 	fmt.Printf("updated jrnl to v%s (%s)\n", rel.Version, ch)
 	return nil
+}
+
+func resolveUpdatedBinary(method installMethod, origExe, realExe string) string {
+	switch method {
+	case installMise:
+		if out, err := exec.Command("mise", "which", "jrnl").Output(); err == nil {
+			if p := strings.TrimSpace(string(out)); p != "" {
+				return p
+			}
+		}
+		if p, err := exec.LookPath("jrnl"); err == nil {
+			return p
+		}
+		return origExe
+	case installHomebrew:
+		if !strings.Contains(filepath.ToSlash(origExe), "/Cellar/jrnl/") {
+			return origExe
+		}
+		if p, err := exec.LookPath("jrnl"); err == nil {
+			return p
+		}
+		return origExe
+	default:
+		return realExe
+	}
+}
+
+var startServeCmdFn = func(bin string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "serve", "--background").CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s serve --background: %w (%s)", bin, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// restartServerAfterUpdate restarts jrnl serve using newBin only when a server
+// was already running before the update. If no server is running it leaves RAM
+// untouched and returns (false, nil).
+func restartServerAfterUpdate(sock, newBin string) (bool, error) {
+	if _, _, ok := runningServer(sock); !ok {
+		return false, nil
+	}
+	lockPath := filepath.Join(filepath.Dir(sock), "jrnl.lock")
+	if err := quitServer(sock, lockPath); err != nil {
+		return false, err
+	}
+	if err := startServeCmdFn(newBin); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func updateStatus() (on bool, what, how string) {

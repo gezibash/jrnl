@@ -73,7 +73,8 @@ the background and prints a non-blocking notice when a newer release exists.
 Run `jrnl update` to back up all journals under `~/.journal/*` and upgrade, or
 `jrnl update --channel beta` to opt into prereleases (`JRNL_NO_UPDATE_CHECK=1`
 disables update checks). Standalone binary updates run a `version` smoke test
-before and after swapping and roll back automatically if verification fails.
+before and after swapping, roll back automatically if verification fails, and
+restart `jrnl serve` automatically if a server was already running.
 
 On a real 159-entry journal (2026-11-22), with 27 reworded questions and 18
 unrelated ones, `jrnl serve` with the built-in model shows the answer for 25
