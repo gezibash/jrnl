@@ -143,7 +143,7 @@ func TestParallelSessionsLoseNothing(t *testing.T) {
 		go func(p int) {
 			defer wg.Done()
 			for i := range each {
-				if _, errOut, err := e.run("", "add", "--kind", "log", fmt.Sprintf("session %d entry %d", p, i)); err != nil {
+				if _, errOut, err := e.run("", "add", "--kind", "log", "--tag", "work", fmt.Sprintf("session %d entry %d", p, i)); err != nil {
 					errs <- errOut
 				}
 			}
@@ -194,7 +194,7 @@ func TestFreshInstall(t *testing.T) {
 
 func TestStopwordsAreNotKeywordHits(t *testing.T) {
 	e := newEnv(t)
-	e.must("A note about something completely different.", "add")
+	e.must("A note about something completely different.", "add", "--tag", "misc")
 	if out := e.must("", "search", "a beeping tone"); strings.TrimSpace(out) != "" {
 		t.Errorf("stopwords should not match unrelated entries:\n%s", out)
 	}
@@ -203,10 +203,10 @@ func TestStopwordsAreNotKeywordHits(t *testing.T) {
 func TestTimeFilters(t *testing.T) {
 	e := newEnv(t)
 	// Fixed clock is Thursday 2026-11-19 15:30 Europe/Berlin.
-	mon := firstID(e.must("Monday work", "add", "--at", "monday"))
-	yest := firstID(e.must("Yesterday work", "add", "--at", "yesterday"))
-	tod := firstID(e.must("Today work", "add"))
-	lastWk := firstID(e.must("Last week work", "add", "--at", "last monday"))
+	mon := firstID(e.must("Monday work", "add", "--tag", "work", "--at", "monday"))
+	yest := firstID(e.must("Yesterday work", "add", "--tag", "work", "--at", "yesterday"))
+	tod := firstID(e.must("Today work", "add", "--tag", "work"))
+	lastWk := firstID(e.must("Last week work", "add", "--tag", "work", "--at", "last monday"))
 
 	if out := e.must("", "list", "--on", "yesterday"); !strings.Contains(out, yest) || strings.Contains(out, tod) {
 		t.Errorf("--on yesterday:\n%s", out)
@@ -224,9 +224,9 @@ func TestTimeFilters(t *testing.T) {
 
 func TestSearchNewestAndOldest(t *testing.T) {
 	e := newEnv(t)
-	a := firstID(e.must("Redis cluster outage one", "add", "--at", "2026-11-10"))
-	b := firstID(e.must("Redis cluster outage two", "add", "--at", "2026-11-15"))
-	c := firstID(e.must("Redis cluster outage three", "add", "--at", "2026-11-18"))
+	a := firstID(e.must("Redis cluster outage one", "add", "--tag", "redis", "--at", "2026-11-10"))
+	b := firstID(e.must("Redis cluster outage two", "add", "--tag", "redis", "--at", "2026-11-15"))
+	c := firstID(e.must("Redis cluster outage three", "add", "--tag", "redis", "--at", "2026-11-18"))
 	if out := e.must("", "search", "--newest", "--limit", "1", "Redis cluster"); !strings.HasPrefix(out, c) {
 		t.Errorf("--newest want %s first:\n%s", c, out)
 	}
@@ -238,8 +238,8 @@ func TestSearchNewestAndOldest(t *testing.T) {
 
 func TestLastSession(t *testing.T) {
 	e := newEnv(t)
-	e.must("Older session entry", "add", "--session", "sess-old", "--at", "yesterday")
-	e.must("Current session entry", "add", "--session", "sess-1")
+	e.must("Older session entry", "add", "--tag", "work", "--session", "sess-old", "--at", "yesterday")
+	e.must("Current session entry", "add", "--tag", "work", "--session", "sess-1")
 	if out := e.must("", "list", "--session", "last"); !strings.Contains(out, "Older session") || strings.Contains(out, "Current session") {
 		t.Errorf("--session last:\n%s", out)
 	}
@@ -265,7 +265,7 @@ func TestFileLinksAndStats(t *testing.T) {
 
 func TestOpenAndClose(t *testing.T) {
 	e := newEnv(t)
-	todo := firstID(e.must("Fix token expiry race", "add", "--kind", "todo"))
+	todo := firstID(e.must("Fix token expiry race", "add", "--kind", "todo", "--tag", "auth"))
 	if out := e.must("", "list", "--status", "open"); !strings.Contains(out, todo) {
 		t.Fatalf("todo should start open:\n%s", out)
 	}
@@ -637,8 +637,8 @@ func TestDoctorFindsMiseShim(t *testing.T) {
 
 func TestListShowsAge(t *testing.T) {
 	e := newEnv(t)
-	e.must("Recent entry", "add")
-	e.must("Old entry", "add", "--at", "3 days ago")
+	e.must("Recent entry", "add", "--tag", "work")
+	e.must("Old entry", "add", "--tag", "work", "--at", "3 days ago")
 	out := e.must("", "list")
 	if !strings.Contains(out, "just now") || !strings.Contains(out, "3d ago") {
 		t.Errorf("list should show ages:\n%s", out)
@@ -676,7 +676,7 @@ func TestProjectBranchAndCommitFromGit(t *testing.T) {
 	if where := strings.TrimSpace(e.must("", "where")); !strings.HasSuffix(where, "/acme-rocket") {
 		t.Fatalf("where = %q, want suffix /acme-rocket", where)
 	}
-	id := firstID(e.must("In main repo", "add"))
+	id := firstID(e.must("In main repo", "add", "--tag", "git"))
 	if out := e.must("", "show", id); !strings.Contains(out, `branch: "main"`) || !strings.Contains(out, "commit: ") {
 		t.Errorf("show in repo:\n%s", out)
 	}
@@ -687,7 +687,7 @@ func TestProjectBranchAndCommitFromGit(t *testing.T) {
 	if where := strings.TrimSpace(e.must("", "where")); !strings.HasSuffix(where, "/acme-rocket") {
 		t.Fatalf("worktree where = %q, want suffix /acme-rocket", where)
 	}
-	id2 := firstID(e.must("In worktree", "add"))
+	id2 := firstID(e.must("In worktree", "add", "--tag", "git"))
 	if out := e.must("", "show", id2); !strings.Contains(out, `branch: "feat-x"`) {
 		t.Errorf("show in worktree:\n%s", out)
 	}
@@ -695,8 +695,8 @@ func TestProjectBranchAndCommitFromGit(t *testing.T) {
 
 func TestSupersedes(t *testing.T) {
 	e := newEnv(t)
-	old := firstID(e.must("Use cloud reranker", "add", "--kind", "decision"))
-	newer := firstID(e.must("Stay fully air-gapped", "add", "--kind", "decision", "--supersedes", old[:14]))
+	old := firstID(e.must("Use cloud reranker", "add", "--kind", "decision", "--tag", "search"))
+	newer := firstID(e.must("Stay fully air-gapped", "add", "--kind", "decision", "--tag", "search", "--supersedes", old[:14]))
 	if out := e.must("", "show", old); !strings.Contains(out, "superseded_by: ["+newer+"]") {
 		t.Errorf("old decision should list superseded_by:\n%s", out)
 	}
@@ -744,11 +744,139 @@ func TestInvalidProjectFlagRefused(t *testing.T) {
 	}
 }
 
+func TestAddEntryLengthLimit(t *testing.T) {
+	e := newEnv(t)
+	// Rejecting an oversize entry on a new project must not create journal.db.
+	if _, errOut, err := e.run(strings.Repeat("a", 1501), "add", "--tag", "auth"); err == nil || !strings.Contains(errOut, "1501 characters (max 1500)") || !strings.Contains(errOut, "--link") {
+		t.Fatalf("1,501 ASCII chars should fail with count and --link hint: %v %q", err, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "test", "journal.db")); err == nil {
+		t.Fatal("failed oversize add created journal.db")
+	}
+
+	// Exactly 1,500 ASCII chars and 1,500 multi-byte UTF-8 runes (4,500 bytes) both succeed.
+	e.must("Exact boundary\n\n"+strings.Repeat("x", 1500-len("Exact boundary\n\n")), "add", "--tag", "auth")
+	e.must("UTF-8 boundary\n\n"+strings.Repeat("—", 1500-len("UTF-8 boundary\n\n")), "add", "--tag", "auth")
+
+	// Explicit --title is capped at 160 runes, and counts toward the 1,500-rune limit
+	// when not already a prefix of body.
+	e.must("short body", "add", "--tag", "auth", "--title", strings.Repeat("t", 160))
+	if _, errOut, err := e.run("short body", "add", "--tag", "auth", "--title", strings.Repeat("t", 161)); err == nil || !strings.Contains(errOut, "--title is 161 characters (max 160)") {
+		t.Errorf("161-char --title should fail: %v %q", err, errOut)
+	}
+	title100 := strings.Repeat("h", 100)
+	e.must(strings.Repeat("b", 1400), "add", "--tag", "auth", "--title", title100)
+	if _, errOut, err := e.run(strings.Repeat("b", 1401), "add", "--tag", "auth", "--title", title100); err == nil || !strings.Contains(errOut, "1501 characters (max 1500)") {
+		t.Errorf("100-char --title + 1,401-char separate body should fail: %v %q", err, errOut)
+	}
+	// Repeating line 1 of body in --title must not double-count line 1.
+	shared := "Shared heading line"
+	e.must(shared+"\n\n"+strings.Repeat("c", 1500-len(shared+"\n\n")), "add", "--tag", "auth", "--title", shared)
+}
+
+func TestAddTagsRequiredNormalizedAndDeduped(t *testing.T) {
+	e := newEnv(t)
+	if _, errOut, err := e.run("Untagged note", "add"); err == nil || !strings.Contains(errOut, "--tag is required") {
+		t.Fatalf("missing --tag on empty project should fail: %v %q", err, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "test", "journal.db")); err == nil {
+		t.Fatal("failed untagged add created journal.db")
+	}
+
+	e.must("First deploy note", "add", "--tag", "deploy")
+	e.must("Second deploy note", "add", "--tag", "deploy", "--tag", "secrets", "--tag", "embeddings", "--tag", "op-agent")
+
+	// Missing --tag on an existing journal lists existing tags with counts.
+	if _, errOut, err := e.run("Missing tag again", "add"); err == nil || !strings.Contains(errOut, "deploy 2") || !strings.Contains(errOut, "secrets 1") {
+		t.Errorf("missing --tag should list existing tag counts: %v %q", err, errOut)
+	}
+
+	// Leading '#' is normalized quietly to the existing tag.
+	if _, errOut, err := e.run("Third deploy note", "add", "--tag", "#deploy"); err != nil || errOut != "" {
+		t.Errorf("--tag #deploy should normalize quietly: %v %q", err, errOut)
+	}
+	if stats := e.must("", "stats"); !strings.Contains(stats, "deploy 3") || strings.Contains(stats, "#deploy") {
+		t.Errorf("expected deploy 3 without #deploy:\n%s", stats)
+	}
+
+	// Non-slug tags (uppercase, spaces, underscores, bare '#') are refused.
+	for _, bad := range []string{"Deploy", "two words", "op_agent", "#", ""} {
+		if _, errOut, err := e.run("Bad tag format", "add", "--tag", bad); err == nil || !strings.Contains(errOut, "--tag") {
+			t.Errorf("--tag %q should fail: %v %q", bad, err, errOut)
+		}
+	}
+
+	// Morphological duplicates are refused against existing tags and within one command.
+	for _, dup := range []string{"deploys", "deployment", "deployed", "op-agents"} {
+		if _, errOut, err := e.run("Duplicate stem tag", "add", "--tag", dup); err == nil || !strings.Contains(errOut, "duplicates existing tag") {
+			t.Errorf("--tag %q should be refused as stem duplicate: %v %q", dup, err, errOut)
+		}
+	}
+	if _, errOut, err := e.run("Intra-command stem dup", "add", "--tag", "billing", "--tag", "billings"); err == nil || !strings.Contains(errOut, "duplicates") {
+		t.Errorf("same-command stem duplicate should fail: %v %q", err, errOut)
+	}
+
+	// Distinct new areas that resemble an existing tag succeed with a stderr hint;
+	// clearly unrelated new areas succeed quietly.
+	if _, errOut, err := e.run("Broker setup", "add", "--tag", "secretd"); err != nil || !strings.Contains(errOut, `new tag "secretd"`) || !strings.Contains(errOut, "secrets 1") {
+		t.Errorf("--tag secretd should succeed and hint secrets 1: %v %q", err, errOut)
+	}
+	if _, errOut, err := e.run("Typo near embeddings", "add", "--tag", "embddings"); err != nil || !strings.Contains(errOut, `new tag "embddings"`) || !strings.Contains(errOut, "embeddings 1") {
+		t.Errorf("--tag embddings should succeed and hint embeddings 1: %v %q", err, errOut)
+	}
+	if _, errOut, err := e.run("Unrelated new area", "add", "--tag", "billing"); err != nil || errOut != "" {
+		t.Errorf("unrelated new tag should succeed quietly: %v %q", err, errOut)
+	}
+}
+
+func TestAddRefusesContinuationTitles(t *testing.T) {
+	e := newEnv(t)
+	for _, bad := range []string{
+		"Auth migration (part 2)",
+		"Part 1: Auth migration",
+		"Auth migration pt. 2",
+		"Auth migration — continued",
+		"Continued: Auth migration",
+		"Auth migration (cont'd)",
+		"Auth migration (cont.)",
+		"[2/3] Auth migration",
+		"Auth migration [1/2]",
+	} {
+		if _, errOut, err := e.run(bad+"\n\nDetails.", "add", "--tag", "auth"); err == nil || !strings.Contains(errOut, "continuation") {
+			t.Errorf("continuation title %q should be refused: %v %q", bad, err, errOut)
+		}
+	}
+	for _, okTitle := range []string{
+		"Recall reaches 25/27 on reworded questions (15/22 short)",
+		"Phase 2 rollout of Traffic Control",
+		"Container startup and continuous profiling",
+		"Third-party webhook retry",
+		"One base-32 digit per part (hair 9, skin 6)",
+	} {
+		e.must(okTitle+"\n\nDetails.", "add", "--tag", "auth")
+	}
+}
+
+func TestCloseNoteLimitAndTagInheritance(t *testing.T) {
+	e := newEnv(t)
+	todo := firstID(e.must("Fix token expiry race", "add", "--kind", "todo", "--tag", "auth", "--tag", "review"))
+	if _, errOut, err := e.run("", "close", todo[:14], "--note", strings.Repeat("n", 1501)); err == nil || !strings.Contains(errOut, "1501 characters (max 1500)") {
+		t.Fatalf("oversize close --note should fail: %v %q", err, errOut)
+	}
+	if out := e.must("", "list", "--status", "open"); !strings.Contains(out, todo) {
+		t.Fatalf("failed close --note should leave entry open:\n%s", out)
+	}
+	e.must("", "close", todo[:14], "--note", "Added mutex around refresh.")
+	if out := e.must("", "list", "--kind", "log", "--tag", "review"); !strings.Contains(out, "Closed: Fix token expiry race") || !strings.Contains(out, "#auth") || !strings.Contains(out, "#review") {
+		t.Errorf("closing log entry should inherit closed entry tags:\n%s", out)
+	}
+}
+
 func TestRmErases(t *testing.T) {
 	e := newEnv(t)
 	secret := "TOP_SECRET_TOKEN_XYZ_987654"
-	id := firstID(e.must("Accidental leak: "+secret, "add"))
-	e.must("Keep this normal note", "add")
+	id := firstID(e.must("Accidental leak: "+secret, "add", "--tag", "secrets"))
+	e.must("Keep this normal note", "add", "--tag", "secrets")
 	e.must("", "rm", id[:14])
 	for _, name := range []string{"journal.db", "journal.db-wal"} {
 		b, err := os.ReadFile(filepath.Join(e.home, "test", name))
@@ -954,8 +1082,8 @@ func TestBuiltInEmbedder(t *testing.T) {
 	needLocalModel(t)
 	e := newEnv(t)
 	e.extra = []string{"JRNL_MODEL_DIR=" + localDir()}
-	login := firstID(e.must("Users could not sign in after the token refresh.", "add"))
-	e.must("Chose Go over Bun for the CLI.", "add", "--kind", "decision")
+	login := firstID(e.must("Users could not sign in after the token refresh.", "add", "--tag", "auth"))
+	e.must("Chose Go over Bun for the CLI.", "add", "--kind", "decision", "--tag", "cli")
 	if out := e.must("", "search", "--fast", "why do logins fail after refreshing credentials"); !strings.HasPrefix(out, login) {
 		t.Errorf("a reworded question should find the sign-in entry first:\n%s", out)
 	}
@@ -969,7 +1097,7 @@ func TestServeAndQueryEndToEnd(t *testing.T) {
 	e := newEnv(t)
 	e.extra = []string{"JRNL_MODEL_DIR=" + localDir()}
 	login := firstID(e.must("Users could not sign in after the token refresh.", "add", "--kind", "bug", "--tag", "auth"))
-	dec := firstID(e.must("Keep jrnl completely offline with built-in embeddings.", "add", "--kind", "decision"))
+	dec := firstID(e.must("Keep jrnl completely offline with built-in embeddings.", "add", "--kind", "decision", "--tag", "embeddings"))
 
 	e.must("", "serve", "--background")
 	sock := filepath.Join(e.home, ".run", "jrnl.sock")
@@ -1008,7 +1136,7 @@ func TestServeAndQueryEndToEnd(t *testing.T) {
 	}
 
 	// Adding a similar decision suggests superseding the earlier one.
-	_, errOut, err := e.run("Keep jrnl air-gapped with only local built-in embeddings.", "add", "--kind", "decision")
+	_, errOut, err := e.run("Keep jrnl air-gapped with only local built-in embeddings.", "add", "--kind", "decision", "--tag", "embeddings")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1072,7 +1200,7 @@ func TestBrokenModelWaits(t *testing.T) {
 	tok, _ := os.ReadFile(filepath.Join(localDir(), "tokenizer.json"))
 	os.WriteFile(filepath.Join(broken, "tokenizer.json"), tok, 0o644)
 	e.extra = []string{"JRNL_MODEL_DIR=" + broken}
-	id := firstID(e.must("Users could not sign in after the token refresh.", "add"))
+	id := firstID(e.must("Users could not sign in after the token refresh.", "add", "--tag", "auth"))
 	if doc := e.must("", "doctor"); !strings.Contains(doc, "1 item(s) waiting") {
 		t.Errorf("the entry should wait for reindex:\n%s", doc)
 	}
@@ -1106,7 +1234,7 @@ func TestModelDownload(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "model")
 	e.extra = []string{"JRNL_MODEL_DIR=" + dir, "JRNL_MODELS_URL=" + hub.URL}
 	corrupt.Store(true)
-	e.must("Users could not sign in after the token refresh.", "add")
+	e.must("Users could not sign in after the token refresh.", "add", "--tag", "auth")
 	if _, errOut, _ := e.run("", "reindex"); !strings.Contains(errOut, "SHA-256") {
 		t.Errorf("a wrong file should be refused: %q", errOut)
 	}

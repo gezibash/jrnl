@@ -19,21 +19,21 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
+	"unicode/utf8"
 )
 
 const usage = `jrnl — air-gapped per-project journal
 
-  jrnl add [flags] [body…]     add an entry (body from args or stdin); prints its ID
-      --title T                default: first line of body
+  jrnl add [flags] [body…]     add an entry (<=1,500 chars, body from args or stdin); prints its ID
+      --title T                standalone title, <=160 chars (default: first line of body)
       --kind K                 decision | bug | idea | todo | log | milestone | note (default note)
-      --tag T                  repeatable
+      --tag T                  required, repeatable (lowercase letters, digits and hyphens)
       --link ID                related entry (ID prefix is enough), repeatable
       --supersedes ID          an earlier entry this one replaces, such as an older decision; repeatable
       --file PATH              file the entry is about, repeatable
       --at WHEN                when it happened (default now), e.g. yesterday
       --open                   track it as open until closed (todo entries start open)
-  jrnl close ID… [--note TEXT] mark entries closed; the note is saved as an entry linked to them
+  jrnl close ID… [--note TEXT] mark entries closed; the note (<=1,500 chars) is saved as a linked entry
   jrnl link FROM TO            link two entries (FROM relates to TO), or change or remove the link
       --supersedes             FROM replaces TO: TO is shown as superseded
       --rm                     remove the link between them
@@ -199,6 +199,15 @@ func open(project string, create bool) (*Store, gitInfo, error) {
 
 var kinds = []string{"decision", "bug", "idea", "todo", "log", "milestone", "note"}
 
+const (
+	maxEntryRunes = 1500
+	maxTitleRunes = 160
+)
+
+var continuationTitleRe = regexp.MustCompile(
+	`(?i)(?:\b(?:part|pt\.?)\s*\d+\b|\bcontinued\b|\bcont'd\b|\bcont\.(?:$|\s|[\)\]\-:;,\.])|^\s*\[\d+\s*/\s*\d+\]|\[\d+\s*/\s*\d+\]\s*$)`,
+)
+
 func cmdAdd(args []string) error {
 	fs, project := newFlags("add")
 	title := fs.String("title", "", "")
@@ -226,28 +235,26 @@ func cmdAdd(args []string) error {
 		body = string(b)
 	}
 	body = strings.TrimSpace(body)
-	if body == "" && *title == "" {
+	*title = strings.TrimSpace(*title)
+	explicitTitle := *title != ""
+	if body == "" && !explicitTitle {
 		return fmt.Errorf("empty entry: give a body as arguments or on stdin")
 	}
-	if *title == "" {
+	if !explicitTitle {
 		*title = firstLine(body)
+	} else if n := utf8.RuneCountInString(*title); n > maxTitleRunes {
+		return fmt.Errorf("--title is %d characters (max %d)", n, maxTitleRunes)
+	}
+	if m := continuationTitleRe.FindString(*title); m != "" {
+		return fmt.Errorf("--title %q looks like a continuation (%q): give each entry a standalone title for one fact and connect related entries with --link", *title, strings.TrimSpace(m))
+	}
+	if n := entryRunes(*title, body, explicitTitle); n > maxEntryRunes {
+		return fmt.Errorf("entry is %d characters (max %d): one fact per entry; split this into separate entries with standalone titles and connect them with --link", n, maxEntryRunes)
 	}
 	// A typo here would otherwise become a kind or tag of its own.
 	if !slices.Contains(kinds, *kind) {
 		return fmt.Errorf("--kind is one of %s, not %q", strings.Join(kinds, ", "), *kind)
 	}
-	for _, t := range tags {
-		if t == "" || strings.ContainsFunc(t, unicode.IsSpace) {
-			return fmt.Errorf("--tag is one word, not %q", t)
-		}
-	}
-
-	s, g, err := open(*project, true)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-
 	ts := now()
 	if *at != "" {
 		sp, err := parseWhen(*at, ts)
@@ -256,6 +263,83 @@ func cmdAdd(args []string) error {
 		}
 		ts = sp.start
 	}
+	if len(tags) == 0 {
+		var none noJournal
+		if rs, _, oerr := open(*project, false); oerr == nil {
+			counts, _ := rs.TagCounts()
+			rs.Close()
+			if len(counts) > 0 {
+				return fmt.Errorf("--tag is required (existing: %s)", formatTagCounts(counts, 12))
+			}
+		} else if !errors.As(oerr, &none) {
+			return oerr
+		}
+		return fmt.Errorf("--tag is required (give at least one lowercase area, e.g. --tag auth)")
+	}
+	var cleanTags multi
+	stemSeen := map[string]string{}
+	for _, raw := range tags {
+		t := strings.TrimPrefix(raw, "#")
+		if t == "" || t != slug(t) {
+			if hint := slug(t); hint != "" {
+				return fmt.Errorf("--tag must be lowercase letters, digits and hyphens (e.g. %q), not %q", hint, raw)
+			}
+			return fmt.Errorf("--tag must be lowercase letters, digits and hyphens, not %q", raw)
+		}
+		if slices.Contains(cleanTags, t) {
+			continue
+		}
+		st := tagStem(t)
+		if prev, ok := stemSeen[st]; ok {
+			return fmt.Errorf("--tag %q duplicates %q; keep one tag form", t, prev)
+		}
+		stemSeen[st] = t
+		cleanTags = append(cleanTags, t)
+	}
+	tags = cleanTags
+
+	s, g, err := open(*project, false)
+	var none noJournal
+	if errors.As(err, &none) {
+		if len(links) > 0 {
+			return fmt.Errorf("--link: no entry %q", links[0])
+		}
+		if len(supersedes) > 0 {
+			return fmt.Errorf("--supersedes: no entry %q", supersedes[0])
+		}
+		s, g, err = open(*project, true)
+	}
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	existing, err := s.TagCounts()
+	if err != nil {
+		return err
+	}
+	exact := make(map[string]int, len(existing))
+	byStem := make(map[string]Count, len(existing))
+	for _, c := range existing {
+		exact[c.Key] = c.N
+		st := tagStem(c.Key)
+		if _, ok := byStem[st]; !ok {
+			byStem[st] = c
+		}
+	}
+	var tagWarnings []string
+	for _, t := range tags {
+		if exact[t] > 0 {
+			continue
+		}
+		if prev, ok := byStem[tagStem(t)]; ok {
+			return fmt.Errorf("--tag %q duplicates existing tag %q (%d entries); use --tag %s", t, prev.Key, prev.N, prev.Key)
+		}
+		if sim := similarTags(t, existing, 3); len(sim) > 0 {
+			tagWarnings = append(tagWarnings, fmt.Sprintf("new tag %q (similar existing: %s)", t, formatTagCounts(sim, 3)))
+		}
+	}
+
 	for i, l := range links {
 		if links[i], err = s.Resolve(l); err != nil {
 			return fmt.Errorf("--link: %w", err)
@@ -280,6 +364,7 @@ func cmdAdd(args []string) error {
 	// Print the ID as soon as the entry is saved, so a later failure can't
 	// lead the caller to retry and create a duplicate.
 	fmt.Println(e.ID)
+	printWarnings(tagWarnings)
 	if e.Kind == "decision" && len(e.Supersedes) == 0 {
 		suggestSupersedes(e)
 	}
@@ -287,6 +372,96 @@ func cmdAdd(args []string) error {
 		return err
 	}
 	return nil
+}
+
+func entryRunes(title, body string, explicitTitle bool) int {
+	bn := utf8.RuneCountInString(body)
+	if !explicitTitle || body == "" {
+		return max(utf8.RuneCountInString(title), bn)
+	}
+	if strings.HasPrefix(body, title) {
+		return bn
+	}
+	return utf8.RuneCountInString(title) + bn
+}
+
+// tagStem stems each hyphen-separated word twice so inflections and suffixes
+// such as deploy, deploys and deployment collapse to one key.
+func tagStem(tag string) string {
+	parts := strings.Split(tag, "-")
+	for i, p := range parts {
+		parts[i] = stem(stem(p))
+	}
+	return strings.Join(parts, "-")
+}
+
+func formatTagCounts(cs []Count, limit int) string {
+	n := min(limit, len(cs))
+	parts := make([]string, n)
+	for i := range n {
+		parts[i] = fmt.Sprintf("%s %d", cs[i].Key, cs[i].N)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func similarTags(tag string, existing []Count, limit int) []Count {
+	type scored struct {
+		c    Count
+		dist int
+	}
+	var matches []scored
+	tr := []rune(tag)
+	for _, c := range existing {
+		er := []rune(c.Key)
+		pref := commonPrefixLen(tr, er)
+		dist := runeEditDistance(tr, er)
+		maxLen := max(len(tr), len(er))
+		closeDist := (maxLen >= 4 && maxLen <= 5 && dist == 1) || (maxLen >= 6 && dist <= 2)
+		if pref >= 4 || closeDist {
+			matches = append(matches, scored{c: c, dist: dist})
+		}
+	}
+	slices.SortStableFunc(matches, func(a, b scored) int {
+		if a.dist != b.dist {
+			return a.dist - b.dist
+		}
+		return b.c.N - a.c.N
+	})
+	out := make([]Count, 0, min(limit, len(matches)))
+	for i := 0; i < len(matches) && i < limit; i++ {
+		out = append(out, matches[i].c)
+	}
+	return out
+}
+
+func commonPrefixLen(a, b []rune) int {
+	n := min(len(a), len(b))
+	for i := range n {
+		if a[i] != b[i] {
+			return i
+		}
+	}
+	return n
+}
+
+func runeEditDistance(a, b []rune) int {
+	prev := make([]int, len(b)+1)
+	curr := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		curr[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, curr[j-1]+1, prev[j-1]+cost)
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(b)]
 }
 
 // suggestSupersedes lists earlier decisions like e, so the agent that wrote
@@ -1109,12 +1284,16 @@ func setStatus(project string, prefixes []string, status, note string) error {
 	if len(prefixes) == 0 {
 		return fmt.Errorf("give at least one entry ID")
 	}
+	note = strings.TrimSpace(note)
+	if n := utf8.RuneCountInString(note); n > maxEntryRunes {
+		return fmt.Errorf("--note is %d characters (max %d): keep the closing note concise and add separate linked entries with --link", n, maxEntryRunes)
+	}
 	s, g, err := open(project, false)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	var ids, titles []string
+	var ids, titles, noteTags []string
 	for _, p := range prefixes {
 		id, err := s.Resolve(p)
 		if err != nil {
@@ -1125,13 +1304,18 @@ func setStatus(project string, prefixes []string, status, note string) error {
 			return err
 		}
 		ids, titles = append(ids, id), append(titles, e.Title)
+		for _, t := range e.Tags {
+			if !slices.Contains(noteTags, t) {
+				noteTags = append(noteTags, t)
+			}
+		}
 	}
 	closedBy := ""
 	if note != "" {
 		ne := Entry{
 			ID: newID(), TS: utc(now()), Project: g.project, Session: os.Getenv("CLAUDE_CODE_SESSION_ID"),
 			Author: defaultAuthor(), Kind: "log", Branch: g.branch, Commit: g.commit,
-			Title: "Closed: " + truncate(strings.Join(titles, "; "), 70), Body: note, Closes: ids,
+			Title: "Closed: " + truncate(strings.Join(titles, "; "), 70), Body: note, Tags: noteTags, Closes: ids,
 		}
 		if err := s.Insert(ne); err != nil {
 			return err

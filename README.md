@@ -117,14 +117,16 @@ jrnl help
 ```
 
 Only `jrnl add` starts a journal; the other commands say so when a project
-has none. `jrnl rm` runs `VACUUM` and truncates the write-ahead log so the
+has none. Every entry requires at least one lowercase `--tag` and is capped at
+1,500 characters (split multi-fact notes into standalone entries connected with
+`--link`). `jrnl rm` runs `VACUUM` and truncates the write-ahead log so the
 removed text is gone from disk; backups made earlier keep their copies.
 
 A newer decision can say which one it replaces, so the decisions on a topic
 read as a thread whose newest entry is the current state:
 
 ```bash
-jrnl add --kind decision --supersedes 01M7WEN3 "Keep jrnl fully air-gapped"
+jrnl add --kind decision --tag setup --supersedes 01M7WEN3 "Keep jrnl fully air-gapped"
 jrnl link NEW OLD --supersedes   # afterwards; --rm removes a wrong link
 ```
 

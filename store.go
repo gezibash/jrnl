@@ -810,6 +810,24 @@ type Count struct {
 	N   int
 }
 
+// TagCounts lists every tag in the journal, most used first.
+func (s *Store) TagCounts() ([]Count, error) {
+	rows, err := s.db.Query(`SELECT tag, count(*) FROM tags GROUP BY 1 ORDER BY 2 DESC, 1 ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Count
+	for rows.Next() {
+		var c Count
+		if err := rows.Scan(&c.Key, &c.N); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // Stats counts matching entries by kind, tag and author.
 func (s *Store) Stats(f Filter) (total int, first, last string, by map[string][]Count, err error) {
 	w, args, err := f.where()
