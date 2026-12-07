@@ -6,6 +6,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -869,6 +870,176 @@ func TestCloseNoteLimitAndTagInheritance(t *testing.T) {
 	e.must("", "close", todo[:14], "--note", "Added mutex around refresh.")
 	if out := e.must("", "list", "--kind", "log", "--tag", "review"); !strings.Contains(out, "Closed: Fix token expiry race") || !strings.Contains(out, "#auth") || !strings.Contains(out, "#review") {
 		t.Errorf("closing log entry should inherit closed entry tags:\n%s", out)
+	}
+}
+
+func TestInsightsSingleProjectTextAndJSON(t *testing.T) {
+	e := newEnv(t)
+	// Reading a project with no journal must fail without creating journal.db.
+	if _, errOut, err := e.run("", "insights"); err == nil || !strings.Contains(errOut, "no journal") {
+		t.Fatalf("insights on missing project should fail: %v %q", err, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(e.home, "test", "journal.db")); err == nil {
+		t.Fatal("insights created journal.db")
+	}
+	for _, bad := range [][]string{
+		{"insights", "--section", "bogus"},
+		{"insights", "--min-sim", "1.5"},
+		{"insights", "--stale", "notaduration"},
+		{"insights", "--limit", "0"},
+	} {
+		if _, _, err := e.run("", bad...); err == nil {
+			t.Errorf("%v: expected validation error", bad)
+		}
+	}
+
+	// Build a controlled journal directly with known vectors and timestamps.
+	// Fixed JRNL_NOW in env is 2026-11-19T15:30:00+01:00 (14:30:00Z).
+	t.Setenv("JRNL_HOME", e.home)
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ins := func(ent Entry, vec []float32) {
+		t.Helper()
+		ent.Project = "test"
+		ent.Author = "me"
+		if err := s.Insert(ent); err != nil {
+			t.Fatal(err)
+		}
+		if vec != nil {
+			if err := s.SetVec(ent.ID, vec, localID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Decisions: d0 superseded by d1; d1 and d2 are active and unlinked (cos ~0.99);
+	// d3 is active and linked to d1 so it must NOT show up as unlinked.
+	ins(Entry{ID: "01DEC000000000000000000000", TS: "2026-11-01T10:00:00Z", Session: "s1", Kind: "decision", Title: "Old replaced rule", Body: "Old replaced rule", Tags: []string{"auth"}}, []float32{1, 0, 0, 0})
+	ins(Entry{ID: "01DEC100000000000000000001", TS: "2026-11-05T10:00:00Z", Session: "s1", Kind: "decision", Title: "Floor lead owns floor", Body: "Floor lead owns floor", Tags: []string{"auth"}, Supersedes: []string{"01DEC000000000000000000000"}}, []float32{1, 0, 0, 0})
+	ins(Entry{ID: "01DEC200000000000000000002", TS: "2026-11-10T10:00:00Z", Session: "s2", Kind: "decision", Title: "Hand moves win over floor lead", Body: "Hand moves win over floor lead", Tags: []string{"auth"}}, []float32{0.99, 0.14, 0, 0})
+	ins(Entry{ID: "01DEC300000000000000000003", TS: "2026-11-11T10:00:00Z", Session: "s2", Kind: "decision", Title: "Linked auth follow-up", Body: "Linked auth follow-up", Tags: []string{"auth"}, Links: []string{"01DEC100000000000000000001", "01DEC200000000000000000002"}}, []float32{0.99, -0.14, 0, 0})
+
+	// Bugs: economy.go hits 2 sessions (3 bugs) -> magnet; shakeout.go hits 1 session (2 bugs) -> excluded.
+	// b1 (s1) and b3 (s2) share vector direction -> cross-session cluster;
+	// b1 (s1) and b2 (s1) are in the same session -> excluded from cross-session cluster.
+	ins(Entry{ID: "01BUG100000000000000000001", TS: "2026-11-05T12:00:00Z", Session: "s1", Kind: "bug", Title: "Economy overflow on load", Body: "Economy overflow on load", Tags: []string{"economy"}, Files: []string{"src/economy.go", "src/shakeout.go"}}, []float32{0, 1, 0, 0})
+	ins(Entry{ID: "01BUG200000000000000000002", TS: "2026-11-05T13:00:00Z", Session: "s1", Kind: "bug", Title: "Economy second same-session bug", Body: "Economy second same-session bug", Tags: []string{"economy"}, Files: []string{"src/economy.go", "src/shakeout.go"}}, []float32{0, 1, 0, 0})
+	ins(Entry{ID: "01BUG300000000000000000003", TS: "2026-11-12T12:00:00Z", Session: "s2", Kind: "bug", Title: "Economy drift after save", Body: "Economy drift after save", Tags: []string{"economy"}, Files: []string{"src/economy.go"}}, []float32{0, 0.98, 0.19, 0})
+
+	// Open & closed work: t1 is 10d old (stale); t2 is today (fresh); t3 closed in 4h.
+	ins(Entry{ID: "01OPN100000000000000000001", TS: "2026-11-09T14:30:00Z", Session: "s1", Kind: "todo", Title: "Stale phone tutorial bug", Body: "Stale phone tutorial bug", Status: "open", Tags: []string{"hud"}}, []float32{0, 0, 1, 0})
+	ins(Entry{ID: "01OPN200000000000000000002", TS: "2026-11-19T12:00:00Z", Session: "s2", Kind: "todo", Title: "Fresh todo today", Body: "Fresh todo today", Status: "open", Tags: []string{"hud"}}, []float32{0, 0, 0, 1})
+	ins(Entry{ID: "01CLS100000000000000000001", TS: "2026-11-18T10:00:00Z", Session: "s2", Kind: "todo", Title: "Closed todo", Body: "Closed todo", Status: "open", Tags: []string{"hud"}}, []float32{0, 0, 0, 1})
+	if _, err := s.db.Exec(`UPDATE entries SET status = 'closed', closed_at = '2026-11-18T14:00:00Z' WHERE id = '01CLS100000000000000000001'`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	// JSON output check.
+	raw := e.must("", "insights", "--json")
+	var got ProjectInsights
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("invalid JSON from insights --json: %v\n%s", err, raw)
+	}
+	if got.ActiveDecisions != 3 || got.SupersededDecisions != 1 {
+		t.Errorf("decisions = %d active / %d superseded, want 3 / 1", got.ActiveDecisions, got.SupersededDecisions)
+	}
+	if len(got.UnlinkedDecisions) != 1 || got.UnlinkedDecisions[0].Newer.ID != "01DEC200000000000000000002" || got.UnlinkedDecisions[0].Older.ID != "01DEC100000000000000000001" {
+		t.Errorf("unlinked_decisions = %+v, want only DEC2 -> DEC1", got.UnlinkedDecisions)
+	}
+	if !strings.Contains(got.UnlinkedDecisions[0].Hint, "jrnl link 01DEC20000 01DEC10000 --supersedes") {
+		t.Errorf("unexpected hint: %q", got.UnlinkedDecisions[0].Hint)
+	}
+	if len(got.BugFiles) != 1 || got.BugFiles[0].Path != "src/economy.go" || got.BugFiles[0].Sessions != 2 || got.BugFiles[0].Bugs != 3 {
+		t.Errorf("bug_files = %+v, want only src/economy.go (2 sessions, 3 bugs)", got.BugFiles)
+	}
+	if len(got.BugClusters) != 2 {
+		t.Errorf("bug_clusters = %+v, want 2 cross-session pairs (b1-b3 and b2-b3, not b1-b2)", got.BugClusters)
+	}
+	if got.StaleOpenCount != 1 || len(got.StaleOpen) != 1 || got.StaleOpen[0].ID != "01OPN100000000000000000001" || got.StaleOpen[0].LaterSessions != 1 {
+		t.Errorf("stale_open = %+v (count %d), want only OPN1 with 1 later session", got.StaleOpen, got.StaleOpenCount)
+	}
+	if got.CloseSpeed == nil || got.CloseSpeed.Closed != 1 || got.CloseSpeed.MedianHours != 4.0 {
+		t.Errorf("close_speed = %+v, want 1 closed / 4.0h median", got.CloseSpeed)
+	}
+
+	// Section filter omits non-requested sections.
+	openOnlyRaw := e.must("", "insights", "--section", "open", "--json")
+	var openOnly ProjectInsights
+	if err := json.Unmarshal([]byte(openOnlyRaw), &openOnly); err != nil {
+		t.Fatal(err)
+	}
+	if len(openOnly.UnlinkedDecisions) != 0 || len(openOnly.BugFiles) != 0 || len(openOnly.StaleOpen) != 1 {
+		t.Errorf("--section open leaked other sections: %+v", openOnly)
+	}
+
+	// Text output includes actionable hint and magnets, omits single-session shakeout.go.
+	txt := e.must("", "insights")
+	for _, want := range []string{"jrnl link 01DEC20000 01DEC10000 --supersedes", "src/economy.go", "Stale phone tutorial bug", "median 4.0h"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("text output missing %q:\n%s", want, txt)
+		}
+	}
+	if strings.Contains(txt, "src/shakeout.go") {
+		t.Errorf("single-session file should not appear as bug magnet:\n%s", txt)
+	}
+}
+
+func TestInsightsAllPortfolioAndEchoes(t *testing.T) {
+	e := newEnv(t)
+	// Empty journal home returns valid empty JSON with exit 0.
+	emptyRaw := e.must("", "insights", "--all", "--json")
+	var emptyRep PortfolioInsights
+	if err := json.Unmarshal([]byte(emptyRaw), &emptyRep); err != nil || len(emptyRep.Projects) != 0 {
+		t.Fatalf("empty --all --json = %q err=%v", emptyRaw, err)
+	}
+
+	t.Setenv("JRNL_HOME", e.home)
+	add := func(proj string, ent Entry, vec []float32) {
+		t.Helper()
+		s, err := Open(proj)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.Close()
+		ent.Project = proj
+		ent.Author = "me"
+		if err := s.Insert(ent); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetVec(ent.ID, vec, localID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("proj-a", Entry{ID: "01PA0000000000000000000001", TS: "2026-11-10T10:00:00Z", Session: "sa", Kind: "decision", Title: "Mise shims off PATH", Body: "Mise shims off PATH", Tags: []string{"setup"}}, []float32{1, 0, 0, 0})
+	add("proj-b", Entry{ID: "01PB0000000000000000000001", TS: "2026-11-11T10:00:00Z", Session: "sb", Kind: "decision", Title: "Claude uses mise shims", Body: "Claude uses mise shims", Tags: []string{"setup"}}, []float32{0.96, 0.28, 0, 0})
+	add("proj-a", Entry{ID: "01PA0000000000000000000002", TS: "2026-11-05T10:00:00Z", Session: "sa", Kind: "bug", Title: "Staging RPC 403", Body: "Staging RPC 403", Status: "open", Tags: []string{"deploy"}}, []float32{0, 1, 0, 0})
+	add("proj-b", Entry{ID: "01PB0000000000000000000002", TS: "2026-11-06T10:00:00Z", Session: "sb", Kind: "bug", Title: "Staging node unreachable", Body: "Staging node unreachable", Tags: []string{"deploy"}}, []float32{0, 0.95, 0.31, 0})
+
+	raw := e.must("", "insights", "--all", "--json")
+	var got PortfolioInsights
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("invalid portfolio JSON: %v\n%s", err, raw)
+	}
+	if len(got.Projects) != 2 || got.TotalEntries != 4 {
+		t.Fatalf("projects=%d total=%d, want 2 and 4", len(got.Projects), got.TotalEntries)
+	}
+	if len(got.DecisionEchoes) != 1 || got.DecisionEchoes[0].A.Project == got.DecisionEchoes[0].B.Project {
+		t.Errorf("decision_echoes = %+v, want 1 cross-project echo", got.DecisionEchoes)
+	}
+	if len(got.BugEchoes) != 1 || got.BugEchoes[0].A.Project == got.BugEchoes[0].B.Project {
+		t.Errorf("bug_echoes = %+v, want 1 cross-project bug echo", got.BugEchoes)
+	}
+	if len(got.OpenBugs) != 1 || got.OpenBugs[0].Project != "proj-a" || got.OpenBugs[0].ID != "01PA0000000000000000000002" {
+		t.Errorf("open_bugs = %+v, want proj-a open bug", got.OpenBugs)
+	}
+
+	txt := e.must("", "insights", "--all")
+	for _, want := range []string{"proj-a", "proj-b", "Mise shims off PATH", "Staging RPC 403"} {
+		if !strings.Contains(txt, want) {
+			t.Errorf("portfolio text output missing %q:\n%s", want, txt)
+		}
 	}
 }
 

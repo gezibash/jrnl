@@ -112,6 +112,7 @@ Root cause: the refresh handler raced with the session writer."
 jrnl search "users logged out"
 jrnl list --on yesterday
 jrnl list --status open --on "last week"
+jrnl insights               # unlinked decisions, bug magnets, stale open work (--all, --json)
 jrnl rm 01M7WEN3        # delete an entry for good and rewrite the database
 jrnl help
 ```

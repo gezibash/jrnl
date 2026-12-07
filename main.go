@@ -47,6 +47,12 @@ const usage = `jrnl — air-gapped per-project journal
       --min-score S            drop hits whose meaning score (cosine) is under S
   jrnl sessions [filters]      recent sessions: last active, how many entries, last title
   jrnl stats [filters]         counts by kind, tag and author
+  jrnl insights [filters]      unlinked decisions, bug magnets, stale open work
+      --all                    scan every journal under ~/.journal and cross-project echoes
+      --section S              decisions | bugs | open | echoes (repeatable; default all)
+      --min-sim F              cosine threshold for similar pairs (default 0.82)
+      --stale D                age threshold for open items (default 7d)
+      --json                   output machine-readable JSON
   jrnl reindex                 download the built-in embedding model (once) and embed pending entries
       --prune                  also delete vectors from older model revisions
   jrnl backup [--all]          consistent copy of this journal, or all under ~/.journal
@@ -85,7 +91,7 @@ func main() {
 	cmds := map[string]func([]string) error{
 		"add": cmdAdd, "show": cmdShow, "read": cmdShow, "open": cmdShow, "list": cmdList, "ls": cmdList, "search": cmdSearch,
 		"reindex": cmdReindex, "backup": cmdBackup, "restore": cmdRestore, "update": cmdUpdate, "where": cmdWhere,
-		"sessions": cmdSessions, "stats": cmdStats, "close": cmdClose, "reopen": cmdReopen, "link": cmdLink, "rm": cmdRm,
+		"sessions": cmdSessions, "stats": cmdStats, "insights": cmdInsights, "close": cmdClose, "reopen": cmdReopen, "link": cmdLink, "rm": cmdRm,
 		"doctor": cmdDoctor, "serve": cmdServe,
 	}
 	name := os.Args[1]
