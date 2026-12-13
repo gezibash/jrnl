@@ -162,3 +162,92 @@ func BenchmarkLoadHits(b *testing.B) {
 		}
 	}
 }
+
+// Compare the same cached query and vectors. The vec0 index is built
+// outside the timed loop, in a temporary table on this connection only.
+func BenchmarkVectorRanking(b *testing.B) {
+	sv := benchServer(b)
+	p, err := sv.project("bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+	q, err := sv.embedQuery(benchQueries[0])
+	if err != nil {
+		b.Fatal(err)
+	}
+	v := encodeVec(q)
+	db, m := p.s.db, p.idx
+	if len(m.vecDoc) != benchEntries {
+		b.Fatalf("expected %d vectors, got %d", benchEntries, len(m.vecDoc))
+	}
+	if _, err := db.Exec(fmt.Sprintf("CREATE VIRTUAL TABLE temp.neighbors USING vec0(v float[%d] distance_metric=cosine)", m.dim)); err != nil {
+		b.Fatal(err)
+	}
+	defer db.Exec("DROP TABLE temp.neighbors")
+	if _, err := db.Exec("INSERT INTO temp.neighbors(rowid,v) SELECT rowid,vec FROM vectors WHERE embedder=?", m.embedder); err != nil {
+		b.Fatal(err)
+	}
+	sims := make([]float32, len(m.ids))
+	b.Run("int8", func(b *testing.B) {
+		for b.Loop() {
+			m.nearest(q, sims, nil, nil, vecCandidates)
+		}
+	})
+	for _, tc := range []struct {
+		name, sql string
+		args      []any
+	}{
+		{"sqlite-scan", "SELECT rowid, vec_distance_cosine(vec,?) AS d FROM vectors WHERE embedder=? ORDER BY d LIMIT ?", []any{v, m.embedder, vecCandidates}},
+		{"sqlite-vec0", "SELECT rowid,distance FROM temp.neighbors WHERE v MATCH ? AND k=? ORDER BY distance", []any{v, vecCandidates}},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			stmt, err := db.Prepare(tc.sql)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer stmt.Close()
+			for b.Loop() {
+				rows, err := stmt.Query(tc.args...)
+				if err != nil {
+					b.Fatal(err)
+				}
+				var id int64
+				var distance float64
+				n := 0
+				for rows.Next() {
+					if err := rows.Scan(&id, &distance); err != nil {
+						b.Fatal(err)
+					}
+					n++
+				}
+				if err := rows.Err(); err != nil || n != vecCandidates {
+					b.Fatal(n, err)
+				}
+			}
+		})
+	}
+	b.Run("sqlite-shortlist", func(b *testing.B) {
+		var hits []Hit
+		for _, doc := range m.nearest(q, sims, nil, nil, vecCandidates) {
+			hits = append(hits, Hit{Entry: Entry{ID: m.ids[doc]}})
+		}
+		for b.Loop() {
+			if err := p.s.questionScores(hits, m.embedder, q); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func BenchmarkServeQuestion(b *testing.B) {
+	sv := benchServer(b)
+	req := query{Project: "bench", Q: "login token refresh", Question: benchQueries[0], Fast: true, MinScore: -1, Limit: 5}
+	if _, err := sv.query(req); err != nil {
+		b.Fatal(err)
+	}
+	for b.Loop() {
+		if _, err := sv.query(req); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

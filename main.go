@@ -1,5 +1,5 @@
 // jrnl is a per-project journal for coding agents. Entries live in SQLite;
-// markdown is only the input and output format.
+// CLI output is human readable by default with opt-in JSON for agents.
 package main
 
 import (
@@ -9,21 +9,25 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
-	"sort"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
-const usage = `jrnl — air-gapped per-project journal
+const usageStart = `jrnl — a local journal for this project
 
+  jrnl help agent              short guide to resuming work, finding evidence and logging changes
+  jrnl help model              embedding model revision and vector search licenses
+
+  jrnl context [filters] [QUERY]   resume work or find current answers for a task
+      --question TEXT          keep current sources with evidence for this question
+      --budget N               cap the entire output in characters (default 3200)
+      --limit N                at most N distinct sources (default 8)
+      --literal | --keyword    find a literal substring or match words without the model
+      --changed                notes about files changed in this Git worktree
   jrnl add [flags] [body…]     add an entry (<=1,500 chars, body from args or stdin); prints its ID
       --title T                standalone title, <=160 chars (default: first line of body)
       --kind K                 decision | bug | idea | todo | log | milestone | note (default note)
@@ -33,65 +37,91 @@ const usage = `jrnl — air-gapped per-project journal
       --file PATH              file the entry is about, repeatable
       --at WHEN                when it happened (default now), e.g. yesterday
       --open                   track it as open until closed (todo entries start open)
+      --key K                  retry a write safely, using a unique event key per project
+      --batch                  save a JSON array from stdin atomically (see jrnl help add)
+      --author A --session ID  override the detected agent and session
   jrnl close ID… [--note TEXT] mark entries closed; the note (<=1,500 chars) is saved as a linked entry
   jrnl link FROM TO            link two entries (FROM relates to TO), or change or remove the link
       --supersedes             FROM replaces TO: TO is shown as superseded
-      --rm                     remove the link between them
+      --rm                     remove ordinary or superseding links in either direction
   jrnl reopen ID…              mark entries open again
   jrnl rm ID…                  delete entries for good and rewrite the database
   jrnl show ID…                print entries as markdown (ID prefix is enough); also read, open
+      --thread                 include decision history, resolutions and direct links
   jrnl list [filters]          newest first; --oldest for oldest first
-  jrnl search [filters] QUERY  keyword + semantic search over entries
+  jrnl search [filters] [QUERY]  keyword + semantic search over entries
+      --question TEXT          check this question against hits for QUERY (defaults to TEXT)
+      --changed                notes about files changed in this Git worktree
       --newest | --oldest      the latest / the first matches, instead of the best
-      --fast                   only hits that clearly match (same gate as jrnl serve)
-      --min-score S            drop hits whose meaning score (cosine) is under S
+      --fast                   prefer strong evidence, may return no hits
+      --keyword                skip embeddings, keep ranked word and identifier matches
+      --literal                exact case-sensitive substring, newest first (no model)
+      --min-score S            minimum cosine similarity (0 to 1, use 0 for broad recall)
+                              overrides the lookup threshold, keeps --question checks
   jrnl sessions [filters]      recent sessions: last active, how many entries, last title
-  jrnl stats [filters]         counts by kind, tag and author
+  jrnl stats [filters]         counts by kind, tag and author (--limit caps each group)
   jrnl insights [filters]      unlinked decisions, bug magnets, stale open work
       --all                    scan every journal under ~/.journal and cross-project echoes
       --section S              decisions | bugs | open | echoes (repeatable; default all)
       --min-sim F              cosine threshold for similar pairs (default 0.82)
       --stale D                age threshold for open items (default 7d)
       --json                   output machine-readable JSON
-  jrnl reindex                 download the built-in embedding model (once) and embed pending entries
+  jrnl reindex                 embed pending entries with the local model
       --prune                  also delete vectors from older model revisions
   jrnl backup [--all]          consistent copy of this journal, or all under ~/.journal
   jrnl restore [--list] [--yes] [BACKUP]  restore journal.db from a backup (default: newest)
-  jrnl update                  check GitHub releases and upgrade (main or beta channel)
+`
+
+const updateHelp = `  jrnl update                  check GitHub releases and upgrade (main or beta channel)
       --channel main|beta      release channel (persisted across updates)
       --check                  check without installing
       --yes                    skip confirmation prompt
       --no-backup              skip automatic backup of ~/.journal/* before upgrading
-  jrnl where                   print this project's journal directory
+`
+
+const usageEnd = `  jrnl where                   print this project's journal directory
   jrnl doctor                  check the journal, built-in model and server
-  jrnl serve [--background]    answer fast searches from memory over ~/.journal/.run/jrnl.sock (for agent hooks)
+  jrnl serve [--background]    keep the search index warm on ~/.journal/.run/jrnl.sock
   jrnl version
 
 filters: --since WHEN  --until WHEN  --on WHEN
+         --current (hide replaced entries and old resolutions)  --branch NAME  --exclude ID (repeatable)
          --kind K  --tag T (repeatable, all must match)  --file NAME
-         --status open|closed  --session ID|last  --author A  --limit N
+         --status open|closed  --session ID|current|last  --author A  --limit N
 WHEN, in local time: today, yesterday, 3 days ago, monday, last monday,
          this week, last week, this month, last month, october, 2026-11-18,
          2026-11, 36h, 7d, 2w. --since takes its start, --until its end,
          --on the whole day, week or month.
---session last: the most recent session before this one.
-every command: --project P (default: from git remote, else directory name)
+--session last selects the most recent session other than the caller's.
+--file accepts a name, a repository path or a location like src/jobs.go:42.
+--project P selects a journal (default from git remote, else directory name).
+Use --json with context, add, close, reopen, link, rm, show, list, search, sessions,
+stats and insights. Use -- to pass text that starts with a dash.
+Run jrnl help COMMAND for details. Start with jrnl help agent.
 
-jrnl runs completely offline with no API keys or config file. Search by meaning
-uses the built-in BAAI/bge-small-en-v1.5 model (downloaded once, 128 MB, via
-jrnl reindex or jrnl serve); keyword search works even without it. Set
-JRNL_NO_UPDATE_CHECK=1 to disable TTY update checks.
 `
+
+func usage() string {
+	if bundledModel != nil {
+		return usageStart + "  jrnl update                  disabled in this offline build\n" + usageEnd +
+			"Offline build. The model comes with jrnl. No downloads or update checks.\n"
+	}
+	return usageStart + updateHelp + usageEnd + `Logging and keyword search work offline. Search by meaning runs locally with
+BAAI/bge-small-en-v1.5. Download the model once (128 MB) with jrnl reindex
+or jrnl serve. JRNL_NO_UPDATE_CHECK=1 disables interactive update checks.
+`
+}
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprint(os.Stderr, usage())
 		os.Exit(2)
 	}
+	var c cli
 	cmds := map[string]func([]string) error{
-		"add": cmdAdd, "show": cmdShow, "read": cmdShow, "open": cmdShow, "list": cmdList, "ls": cmdList, "search": cmdSearch,
+		"context": c.cmdContext, "add": c.cmdAdd, "show": c.cmdShow, "read": c.cmdShow, "open": c.cmdShow, "list": c.cmdList, "ls": c.cmdList, "search": c.cmdSearch,
 		"reindex": cmdReindex, "backup": cmdBackup, "restore": cmdRestore, "update": cmdUpdate, "where": cmdWhere,
-		"sessions": cmdSessions, "stats": cmdStats, "insights": cmdInsights, "close": cmdClose, "reopen": cmdReopen, "link": cmdLink, "rm": cmdRm,
+		"sessions": c.cmdSessions, "stats": c.cmdStats, "insights": c.cmdInsights, "close": c.cmdClose, "reopen": c.cmdReopen, "link": c.cmdLink, "rm": c.cmdRm,
 		"doctor": cmdDoctor, "serve": cmdServe,
 	}
 	name := os.Args[1]
@@ -100,19 +130,46 @@ func main() {
 		return
 	}
 	if name == "help" || name == "-h" || name == "--help" {
-		fmt.Print(usage)
+		if len(os.Args) > 2 {
+			name = os.Args[2]
+			switch name {
+			case "agent":
+				fmt.Print(agentHelp)
+				return
+			case "model":
+				fmt.Printf("https://huggingface.co/%s/tree/%s\n\n%s\nsqlite-vec\n\n%s", localRepo, localRev, modelLicense, vectorLicense)
+				return
+			}
+			if _, ok := cmds[name]; !ok && name != "version" {
+				fmt.Fprintf(os.Stderr, "jrnl: unknown command %q\n", name)
+				os.Exit(2)
+			}
+			commandHelp(name)
+		} else {
+			fmt.Print(usage())
+		}
 		return
 	}
 	cmd, ok := cmds[name]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "jrnl: unknown command %q\n\n%s", name, usage)
+		fmt.Fprintf(os.Stderr, "jrnl: unknown command %q\n\n%s", name, usage())
 		os.Exit(2)
 	}
 	if err := cmd(os.Args[2:]); err != nil {
-		fmt.Fprintln(os.Stderr, "jrnl:", err)
+		if errors.Is(err, flag.ErrHelp) {
+			commandHelp(name)
+			return
+		}
+		if c.json {
+			json.NewEncoder(os.Stderr).Encode(map[string]string{"error": err.Error()})
+		} else {
+			fmt.Fprintln(os.Stderr, "jrnl:", err)
+		}
 		os.Exit(1)
 	}
-	maybeNotifyUpdate(name)
+	if !c.json {
+		maybeNotifyUpdate(name)
+	}
 }
 
 // version is set at release build time: -ldflags "-X main.version=1.0.0".
@@ -128,7 +185,25 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
 	for {
 		if err := fs.Parse(args); err != nil {
+			// A bad option may precede --json. Still honor the caller's
+			// requested error format, unless it was passed as literal text.
+			if fs.Lookup("json") != nil && !flagSet(fs, "json") {
+				for _, a := range fs.Args() {
+					if a == "--" {
+						break
+					}
+					if a == "--json" || a == "-json" || a == "--json=true" {
+						fs.Set("json", "true")
+						break
+					}
+				}
+			}
 			return nil, err
+		}
+		// flag.Parse consumes the terminator. Do not parse the remainder
+		// again, even when more than one argument begins with a dash.
+		if n := len(args) - fs.NArg(); n > 0 && args[n-1] == "--" {
+			return append(pos, fs.Args()...), nil
 		}
 		if fs.NArg() == 0 {
 			return pos, nil
@@ -140,12 +215,16 @@ func parse(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func newFlags(name string) (*flag.FlagSet, *string) {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	return fs, fs.String("project", "", "project name")
 }
 
 func filterFlags(fs *flag.FlagSet) (*Filter, *int) {
 	f := &Filter{}
+	fs.StringVar(&f.Branch, "branch", "", "")
+	fs.Var((*multi)(&f.Exclude), "exclude", "")
+	fs.BoolVar(&f.Current, "current", false, "hide superseded entries")
 	fs.StringVar(&f.Kind, "kind", "", "")
 	fs.StringVar(&f.Session, "session", "", "")
 	fs.StringVar(&f.Author, "author", "", "")
@@ -158,10 +237,31 @@ func filterFlags(fs *flag.FlagSet) (*Filter, *int) {
 	return f, fs.Int("limit", 20, "")
 }
 
-// resolveFilter turns --session last into the previous session's ID.
-// me is the caller's own session, which "last" skips.
-func resolveFilter(s *Store, f *Filter, me string) error {
-	if f.Session == "last" {
+// A portfolio exclusion may belong to another project. Resolve prefixes
+// independently in each journal, retaining ambiguity errors.
+func (f *Filter) resolve(s *Store, me string, portfolio bool) error {
+	var excluded []string
+	for _, id := range f.Exclude {
+		if len(id) == 26 {
+			excluded = append(excluded, strings.ToUpper(id))
+			continue
+		}
+		full, err := s.Resolve(id)
+		if portfolio && errors.Is(err, errNoEntry) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("--exclude: %w", err)
+		}
+		excluded = append(excluded, full)
+	}
+	f.Exclude = excluded
+	if f.Session == "current" {
+		if me == "" {
+			return errors.New("no current agent session, use --session ID")
+		}
+		f.Session = me
+	} else if f.Session == "last" {
 		id, err := s.LastSession(me)
 		if err != nil {
 			return err
@@ -197,388 +297,18 @@ func open(project string, create bool) (*Store, gitInfo, error) {
 	}
 	g.project = project
 	if _, err := os.Stat(filepath.Join(journalHome(), project, "journal.db")); err != nil && !create {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, g, err
+		}
 		return nil, g, noJournal{project}
 	}
 	s, err := Open(project)
 	return s, g, err
 }
 
-var kinds = []string{"decision", "bug", "idea", "todo", "log", "milestone", "note"}
-
-const (
-	maxEntryRunes = 1500
-	maxTitleRunes = 160
-)
-
-var continuationTitleRe = regexp.MustCompile(
-	`(?i)(?:\b(?:part|pt\.?)\s*\d+\b|\bcontinued\b|\bcont'd\b|\bcont\.(?:$|\s|[\)\]\-:;,\.])|^\s*\[\d+\s*/\s*\d+\]|\[\d+\s*/\s*\d+\]\s*$)`,
-)
-
-func cmdAdd(args []string) error {
-	fs, project := newFlags("add")
-	title := fs.String("title", "", "")
-	kind := fs.String("kind", "note", "")
-	author := fs.String("author", defaultAuthor(), "")
-	session := fs.String("session", os.Getenv("CLAUDE_CODE_SESSION_ID"), "")
-	var tags, links, supersedes, files multi
-	fs.Var(&tags, "tag", "")
-	fs.Var(&links, "link", "")
-	fs.Var(&supersedes, "supersedes", "")
-	fs.Var(&files, "file", "")
-	at := fs.String("at", "", "")
-	open_ := fs.Bool("open", false, "")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-
-	body := strings.Join(pos, " ")
-	if body == "" && !isTerminal(os.Stdin) {
-		b, err := io.ReadAll(os.Stdin)
-		if err != nil {
-			return err
-		}
-		body = string(b)
-	}
-	body = strings.TrimSpace(body)
-	*title = strings.TrimSpace(*title)
-	explicitTitle := *title != ""
-	if body == "" && !explicitTitle {
-		return fmt.Errorf("empty entry: give a body as arguments or on stdin")
-	}
-	if !explicitTitle {
-		*title = firstLine(body)
-	} else if n := utf8.RuneCountInString(*title); n > maxTitleRunes {
-		return fmt.Errorf("--title is %d characters (max %d)", n, maxTitleRunes)
-	}
-	if m := continuationTitleRe.FindString(*title); m != "" {
-		return fmt.Errorf("--title %q looks like a continuation (%q): give each entry a standalone title for one fact and connect related entries with --link", *title, strings.TrimSpace(m))
-	}
-	if n := entryRunes(*title, body, explicitTitle); n > maxEntryRunes {
-		return fmt.Errorf("entry is %d characters (max %d): one fact per entry; split this into separate entries with standalone titles and connect them with --link", n, maxEntryRunes)
-	}
-	// A typo here would otherwise become a kind or tag of its own.
-	if !slices.Contains(kinds, *kind) {
-		return fmt.Errorf("--kind is one of %s, not %q", strings.Join(kinds, ", "), *kind)
-	}
-	ts := now()
-	if *at != "" {
-		sp, err := parseWhen(*at, ts)
-		if err != nil {
-			return fmt.Errorf("--at: %w", err)
-		}
-		ts = sp.start
-	}
-	if len(tags) == 0 {
-		var none noJournal
-		if rs, _, oerr := open(*project, false); oerr == nil {
-			counts, _ := rs.TagCounts()
-			rs.Close()
-			if len(counts) > 0 {
-				return fmt.Errorf("--tag is required (existing: %s)", formatTagCounts(counts, 12))
-			}
-		} else if !errors.As(oerr, &none) {
-			return oerr
-		}
-		return fmt.Errorf("--tag is required (give at least one lowercase area, e.g. --tag auth)")
-	}
-	var cleanTags multi
-	stemSeen := map[string]string{}
-	for _, raw := range tags {
-		t := strings.TrimPrefix(raw, "#")
-		if t == "" || t != slug(t) {
-			if hint := slug(t); hint != "" {
-				return fmt.Errorf("--tag must be lowercase letters, digits and hyphens (e.g. %q), not %q", hint, raw)
-			}
-			return fmt.Errorf("--tag must be lowercase letters, digits and hyphens, not %q", raw)
-		}
-		if slices.Contains(cleanTags, t) {
-			continue
-		}
-		st := tagStem(t)
-		if prev, ok := stemSeen[st]; ok {
-			return fmt.Errorf("--tag %q duplicates %q; keep one tag form", t, prev)
-		}
-		stemSeen[st] = t
-		cleanTags = append(cleanTags, t)
-	}
-	tags = cleanTags
-
-	s, g, err := open(*project, false)
-	var none noJournal
-	if errors.As(err, &none) {
-		if len(links) > 0 {
-			return fmt.Errorf("--link: no entry %q", links[0])
-		}
-		if len(supersedes) > 0 {
-			return fmt.Errorf("--supersedes: no entry %q", supersedes[0])
-		}
-		s, g, err = open(*project, true)
-	}
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-
-	existing, err := s.TagCounts()
-	if err != nil {
-		return err
-	}
-	exact := make(map[string]int, len(existing))
-	byStem := make(map[string]Count, len(existing))
-	for _, c := range existing {
-		exact[c.Key] = c.N
-		st := tagStem(c.Key)
-		if _, ok := byStem[st]; !ok {
-			byStem[st] = c
-		}
-	}
-	var tagWarnings []string
-	for _, t := range tags {
-		if exact[t] > 0 {
-			continue
-		}
-		if prev, ok := byStem[tagStem(t)]; ok {
-			return fmt.Errorf("--tag %q duplicates existing tag %q (%d entries); use --tag %s", t, prev.Key, prev.N, prev.Key)
-		}
-		if sim := similarTags(t, existing, 3); len(sim) > 0 {
-			tagWarnings = append(tagWarnings, fmt.Sprintf("new tag %q (similar existing: %s)", t, formatTagCounts(sim, 3)))
-		}
-	}
-
-	for i, l := range links {
-		if links[i], err = s.Resolve(l); err != nil {
-			return fmt.Errorf("--link: %w", err)
-		}
-	}
-	for i, l := range supersedes {
-		if supersedes[i], err = s.Resolve(l); err != nil {
-			return fmt.Errorf("--supersedes: %w", err)
-		}
-	}
-	e := Entry{
-		ID: newID(), TS: utc(ts), Project: g.project,
-		Session: *session, Author: *author, Kind: *kind, Branch: g.branch, Commit: g.commit,
-		Title: *title, Body: body, Tags: tags, Links: links, Supersedes: supersedes, Files: files,
-	}
-	if *open_ || *kind == "todo" {
-		e.Status = "open"
-	}
-	if err := s.Insert(e); err != nil {
-		return err
-	}
-	// Print the ID as soon as the entry is saved, so a later failure can't
-	// lead the caller to retry and create a duplicate.
-	fmt.Println(e.ID)
-	printWarnings(tagWarnings)
-	if e.Kind == "decision" && len(e.Supersedes) == 0 {
-		suggestSupersedes(e)
-	}
-	if _, _, _, err := embedPending(s, e.ID, false, false, true); err != nil {
-		return err
-	}
-	return nil
-}
-
-func entryRunes(title, body string, explicitTitle bool) int {
-	bn := utf8.RuneCountInString(body)
-	if !explicitTitle || body == "" {
-		return max(utf8.RuneCountInString(title), bn)
-	}
-	if strings.HasPrefix(body, title) {
-		return bn
-	}
-	return utf8.RuneCountInString(title) + bn
-}
-
-// tagStem stems each hyphen-separated word twice so inflections and suffixes
-// such as deploy, deploys and deployment collapse to one key.
-func tagStem(tag string) string {
-	parts := strings.Split(tag, "-")
-	for i, p := range parts {
-		parts[i] = stem(stem(p))
-	}
-	return strings.Join(parts, "-")
-}
-
-func formatTagCounts(cs []Count, limit int) string {
-	n := min(limit, len(cs))
-	parts := make([]string, n)
-	for i := range n {
-		parts[i] = fmt.Sprintf("%s %d", cs[i].Key, cs[i].N)
-	}
-	return strings.Join(parts, ", ")
-}
-
-func similarTags(tag string, existing []Count, limit int) []Count {
-	type scored struct {
-		c    Count
-		dist int
-	}
-	var matches []scored
-	tr := []rune(tag)
-	for _, c := range existing {
-		er := []rune(c.Key)
-		pref := commonPrefixLen(tr, er)
-		dist := runeEditDistance(tr, er)
-		maxLen := max(len(tr), len(er))
-		closeDist := (maxLen >= 4 && maxLen <= 5 && dist == 1) || (maxLen >= 6 && dist <= 2)
-		if pref >= 4 || closeDist {
-			matches = append(matches, scored{c: c, dist: dist})
-		}
-	}
-	slices.SortStableFunc(matches, func(a, b scored) int {
-		if a.dist != b.dist {
-			return a.dist - b.dist
-		}
-		return b.c.N - a.c.N
-	})
-	out := make([]Count, 0, min(limit, len(matches)))
-	for i := 0; i < len(matches) && i < limit; i++ {
-		out = append(out, matches[i].c)
-	}
-	return out
-}
-
-func commonPrefixLen(a, b []rune) int {
-	n := min(len(a), len(b))
-	for i := range n {
-		if a[i] != b[i] {
-			return i
-		}
-	}
-	return n
-}
-
-func runeEditDistance(a, b []rune) int {
-	prev := make([]int, len(b)+1)
-	curr := make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		curr[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			curr[j] = min(prev[j]+1, curr[j-1]+1, prev[j-1]+cost)
-		}
-		prev, curr = curr, prev
-	}
-	return prev[len(b)]
-}
-
-// suggestSupersedes lists earlier decisions like e, so the agent that wrote
-// it can say which one it replaces while it still knows. It asks a running
-// jrnl serve (a search there takes about a millisecond) and stays quiet
-// without one; it never links anything itself, since a wrong supersedes
-// link hides a decision that still holds.
-func suggestSupersedes(e Entry) {
-	q := truncate(e.Title+"\n"+e.Body, 500)
-	v := url.Values{"project": {e.Project}, "q": {q}, "kind": {"decision"}, "limit": {"3"}, "exclude": {e.ID}}
-	r, err := socketClient(socketPath()).Get("http://jrnl/search?" + v.Encode())
-	if err != nil {
-		return
-	}
-	defer r.Body.Close()
-	b, _ := io.ReadAll(r.Body)
-	if r.StatusCode != http.StatusOK || strings.TrimSpace(string(b)) == "" {
-		return
-	}
-	fmt.Fprintf(os.Stderr, "jrnl: earlier decisions like this one. If it replaces one, run: jrnl link %s <ID> --supersedes\n%s",
-		e.ID, b)
-}
-
-func cmdLink(args []string) error {
-	fs, project := newFlags("link")
-	supersedes := fs.Bool("supersedes", false, "")
-	rm := fs.Bool("rm", false, "")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) != 2 {
-		return fmt.Errorf("link: give two entry IDs, FROM and TO")
-	}
-	s, _, err := open(*project, false)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	from, err := s.Resolve(pos[0])
-	if err != nil {
-		return err
-	}
-	to, err := s.Resolve(pos[1])
-	if err != nil {
-		return err
-	}
-	if *rm {
-		found, err := s.Unlink(from, to)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("link: %s and %s are not linked", from, to)
-		}
-		fmt.Printf("%s  unlinked  %s\n", from, to)
-		return nil
-	}
-	typ := "relates"
-	if *supersedes {
-		typ = "supersedes"
-	}
-	if err := s.Link(from, to, typ); err != nil {
-		return err
-	}
-	fmt.Printf("%s  %s  %s\n", from, typ, to)
-	return nil
-}
-
-// cmdRm deletes entries for good: the way out when a secret, or something
-// wrong, was written down. Backups made earlier keep their copies.
-func cmdRm(args []string) error {
-	fs, project := newFlags("rm")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-	if len(pos) == 0 {
-		return fmt.Errorf("rm: give at least one entry ID")
-	}
-	s, _, err := open(*project, false)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	var ids, titles []string
-	for _, p := range pos {
-		id, err := s.Resolve(p)
-		if err != nil {
-			return err
-		}
-		e, err := s.Get(id)
-		if err != nil {
-			return err
-		}
-		ids, titles = append(ids, id), append(titles, e.Title)
-	}
-	if err := s.Remove(ids); err != nil {
-		return err
-	}
-	for i, id := range ids {
-		fmt.Printf("%s  removed  %s\n", id, titles[i])
-	}
-	if bs, _ := filepath.Glob(filepath.Join(s.dir, "backups", "*.db")); len(bs) > 0 {
-		fmt.Fprintf(os.Stderr, "jrnl: %d backup(s) in %s may still hold them\n", len(bs), filepath.Join(s.dir, "backups"))
-	}
-	return nil
-}
-
-func cmdShow(args []string) error {
-	fs, project := newFlags("show")
+func (c *cli) cmdShow(args []string) error {
+	fs, project := c.flags("show")
+	thread := fs.Bool("thread", false, "")
 	ids, err := parse(fs, args)
 	if err != nil {
 		return err
@@ -586,20 +316,36 @@ func cmdShow(args []string) error {
 	if len(ids) == 0 {
 		return fmt.Errorf("show: give at least one entry ID")
 	}
-	s, _, err := open(*project, false)
+	s, g, err := open(*project, false)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
 	for i, p := range ids {
-		id, err := s.Resolve(p)
+		if ids[i], err = s.Resolve(p); err != nil {
+			return err
+		}
+	}
+	if *thread {
+		if len(ids) != 1 {
+			return errors.New("show --thread takes one entry ID")
+		}
+		ids, err = s.thread(ids[0])
 		if err != nil {
 			return err
 		}
-		e, err := s.Get(id)
-		if err != nil {
-			return err
-		}
+	}
+	entries, err := s.getMany(ids)
+	if err != nil {
+		return err
+	}
+	if len(entries) != len(ids) {
+		return errors.New("an entry was removed while reading")
+	}
+	if c.json {
+		return emit(map[string]any{"project": g.project, "entries": entries})
+	}
+	for i, e := range entries {
 		if i > 0 {
 			fmt.Println()
 		}
@@ -637,6 +383,7 @@ func printEntry(e Entry) {
 	list("supersedes", e.Supersedes)
 	list("superseded_by", e.SupersededBy)
 	list("links", e.Links)
+	list("closes", e.Closes)
 	list("linked_from", e.LinkedFrom)
 	files := make([]string, len(e.Files))
 	for i, f := range e.Files {
@@ -672,30 +419,39 @@ func summaryLine(e Entry) string {
 	if e.Status != "" {
 		line += "  [" + e.Status + "]"
 	}
+	if len(e.SupersededBy) > 0 {
+		line += "  [superseded by " + strings.Join(e.SupersededBy, ", ") + "]"
+	}
+	if e.ClosedBy != "" {
+		line += "  [resolution " + e.ClosedBy + "]"
+	}
 	for _, t := range e.Tags {
 		line += " #" + t
 	}
 	return line
 }
 
-func cmdList(args []string) error {
-	fs, project := newFlags("list")
+func (c *cli) cmdList(args []string) error {
+	fs, project := c.flags("list")
 	f, limit := filterFlags(fs)
 	oldest := fs.Bool("oldest", false, "")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args, limit); err != nil {
 		return err
 	}
-	s, _, err := open(*project, false)
+	s, g, err := open(*project, false)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	if err := resolveFilter(s, f, os.Getenv("CLAUDE_CODE_SESSION_ID")); err != nil {
+	if err := f.resolve(s, currentSession(), false); err != nil {
 		return err
 	}
 	es, err := s.List(*f, *limit, *oldest)
 	if err != nil {
 		return err
+	}
+	if c.json {
+		return emit(map[string]any{"project": g.project, "entries": array(es)})
 	}
 	for _, e := range es {
 		fmt.Println(summaryLine(e))
@@ -703,22 +459,28 @@ func cmdList(args []string) error {
 	return nil
 }
 
-func cmdSessions(args []string) error {
-	fs, project := newFlags("sessions")
+func (c *cli) cmdSessions(args []string) error {
+	fs, project := c.flags("sessions")
 	f, limit := filterFlags(fs)
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args, limit); err != nil {
 		return err
 	}
-	s, _, err := open(*project, false)
+	s, g, err := open(*project, false)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
+	if err := f.resolve(s, currentSession(), false); err != nil {
+		return err
+	}
 	ss, err := s.Sessions(*f, *limit)
 	if err != nil {
 		return err
 	}
-	me := os.Getenv("CLAUDE_CODE_SESSION_ID")
+	me := currentSession()
+	if c.json {
+		return emit(map[string]any{"project": g.project, "current_session": me, "sessions": array(ss)})
+	}
 	for _, si := range ss {
 		mark := ""
 		if si.ID == me {
@@ -729,23 +491,31 @@ func cmdSessions(args []string) error {
 	return nil
 }
 
-func cmdStats(args []string) error {
-	fs, project := newFlags("stats")
-	f, _ := filterFlags(fs)
-	if _, err := parse(fs, args); err != nil {
+func (c *cli) cmdStats(args []string) error {
+	fs, project := c.flags("stats")
+	f, limit := filterFlags(fs)
+	if err := parseNoArgs(fs, args, limit); err != nil {
 		return err
 	}
-	s, _, err := open(*project, false)
+	s, g, err := open(*project, false)
 	if err != nil {
 		return err
 	}
 	defer s.Close()
-	if err := resolveFilter(s, f, os.Getenv("CLAUDE_CODE_SESSION_ID")); err != nil {
+	if err := f.resolve(s, currentSession(), false); err != nil {
 		return err
 	}
 	total, first, last, by, err := s.Stats(*f)
 	if err != nil {
 		return err
+	}
+	if flagSet(fs, "limit") {
+		for name, counts := range by {
+			by[name] = counts[:min(*limit, len(counts))]
+		}
+	}
+	if c.json {
+		return emit(map[string]any{"project": g.project, "total": total, "first": first, "last": last, "by": by})
 	}
 	fmt.Printf("%d entries", total)
 	if total > 0 {
@@ -762,175 +532,6 @@ func cmdStats(args []string) error {
 		}
 	}
 	return nil
-}
-
-func cmdSearch(args []string) error {
-	fs, project := newFlags("search")
-	f, limit := filterFlags(fs)
-	newest := fs.Bool("newest", false, "")
-	oldest := fs.Bool("oldest", false, "")
-	fast := fs.Bool("fast", false, "")
-	minScore := fs.Float64("min-score", -1, "")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-	req := query{Q: strings.TrimSpace(strings.Join(pos, " ")), Filter: *f, Limit: *limit, Fast: *fast,
-		MinScore: *minScore, Me: os.Getenv("CLAUDE_CODE_SESSION_ID")}
-	if req.Q == "" {
-		return fmt.Errorf("search: give a query")
-	}
-	switch {
-	case *newest && *oldest:
-		return fmt.Errorf("search: pick one of --newest and --oldest")
-	case *newest:
-		req.Order = "newest"
-	case *oldest:
-		req.Order = "oldest"
-	}
-	req.Project = *project
-	if req.Project == "" {
-		req.Project = detectGit().project
-	}
-	if err := checkProject(req.Project); err != nil {
-		return err
-	}
-	if _, err := os.Stat(filepath.Join(journalHome(), req.Project, "journal.db")); err != nil {
-		return noJournal{req.Project}
-	}
-	if err := req.Filter.pinDates(); err != nil {
-		return err
-	}
-	if res, ok, err := serverQuery(req); err != nil {
-		return err
-	} else if ok {
-		printWarnings(res.Warn)
-		printHits(os.Stdout, res.Hits)
-		return nil
-	}
-	// No server: the same ranking, from the journal read into memory
-	// (about 8 ms per 1,000 entries).
-	s, err := Open(req.Project)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	idx, err := buildMemIndex(s, localID)
-	if err != nil {
-		return err
-	}
-	hits, warns, err := rankHits(s, idx, req, nil)
-	if err != nil {
-		return err
-	}
-	hits = finishHits(req, hits)
-	printWarnings(warns)
-	printHits(os.Stdout, hits)
-	return nil
-}
-
-// query is one text search, as a command sends it to jrnl serve.
-type query struct {
-	Version, Embedder string
-	Project, Q        string
-	Filter            Filter
-	Limit             int
-	Order             string // "", newest or oldest
-	Fast              bool
-	MinScore          float64
-	Me                string // the caller's session, for --session last
-}
-
-type queryResult struct {
-	Hits []Hit
-	Warn []string
-}
-
-func printWarnings(warns []string) {
-	for _, w := range warns {
-		fmt.Fprintln(os.Stderr, "jrnl: "+w)
-	}
-}
-
-// rankHits embeds the question locally and ranks the journal.
-func rankHits(s *Store, idx *memIndex, r query, embedQ func(string) ([]float32, error)) (hits []Hit, warns []string, err error) {
-	f := r.Filter
-	if err := resolveFilter(s, &f, r.Me); err != nil {
-		return nil, nil, err
-	}
-	if embedQ == nil {
-		embedQ = func(q string) ([]float32, error) {
-			v, err := embedTexts([]string{formatQuery(q)}, false, false)
-			if err != nil {
-				return nil, err
-			}
-			return v[0], nil
-		}
-	}
-	var qvec []float32
-	qvec, embErr := embedQ(r.Q)
-	if embErr != nil && !errors.Is(embErr, errNoModel) {
-		warns = append(warns, fmt.Sprintf("keyword search only: %v", embErr))
-	}
-	only, err := s.allowed(f)
-	if err != nil {
-		return nil, nil, err
-	}
-	cands := idx.rank(r.Q, qvec, only, r.Order)
-	fast := r.Fast && r.Order == ""
-	if fast {
-		g := localGate
-		if r.MinScore >= 0 {
-			g = gate{float32(r.MinScore), float32(r.MinScore)}
-		}
-		cands = gateCut(cands, qvec != nil, g, r.Limit)
-	}
-	if hits, err = s.hits(cands, r.Q); err != nil {
-		return nil, nil, err
-	}
-	if fast {
-		return hits, warns, nil
-	}
-	if len(hits) == 0 && errors.Is(embErr, errNoModel) {
-		warns = append(warns, "no keyword match; search by meaning is off (run `jrnl reindex` once)")
-	}
-	if qvec != nil && r.MinScore > 0 {
-		hits = slices.DeleteFunc(hits, func(h Hit) bool { return float64(h.Sim) < r.MinScore })
-	}
-	return hits, warns, nil
-}
-
-// finishHits orders and trims ranked hits.
-func finishHits(r query, hits []Hit) []Hit {
-	if r.Fast && r.Order == "" {
-		return hits
-	}
-	if r.Order != "" {
-		sort.SliceStable(hits, func(i, j int) bool {
-			if r.Order == "oldest" {
-				return hits[i].Entry.TS < hits[j].Entry.TS
-			}
-			return hits[i].Entry.TS > hits[j].Entry.TS
-		})
-	}
-	if len(hits) > r.Limit {
-		hits = hits[:r.Limit]
-	}
-	return hits
-}
-
-func printHits(w io.Writer, hits []Hit) {
-	for _, h := range hits {
-		fmt.Fprintf(w, "%s  (%s)\n", summaryLine(h.Entry), strings.Join(h.Via, "+"))
-		if h.Snippet != "" {
-			fmt.Fprintf(w, "    %s\n", oneLine(h.Snippet))
-		} else if h.Entry.Body != "" {
-			fmt.Fprintf(w, "    %s\n", truncate(oneLine(h.Entry.Body), 160))
-		}
-		if h.MatchFile != "" {
-			fmt.Fprintf(w, "    file: %s\n", h.MatchFile)
-		}
-	}
 }
 
 func cmdReindex(args []string) error {
@@ -1226,9 +827,23 @@ func slug(s string) string {
 	return strings.TrimSuffix(b.String(), "-")
 }
 
+// A Codex thread survives process restarts. Prefer it to the transient
+// session ID. Use an explicit Claude session in a nested Claude process.
+func currentSession() string {
+	for _, name := range []string{"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"} {
+		if id := os.Getenv(name); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
 func defaultAuthor() string {
-	if os.Getenv("CLAUDECODE") != "" {
+	if os.Getenv("CLAUDECODE") != "" || os.Getenv("CLAUDE_CODE_SESSION_ID") != "" {
 		return "claude"
+	}
+	if currentSession() != "" {
+		return "codex"
 	}
 	return "me"
 }
@@ -1263,81 +878,6 @@ func localTime(ts string) string {
 func isTerminal(f *os.File) bool {
 	st, err := f.Stat()
 	return err == nil && st.Mode()&os.ModeCharDevice != 0
-}
-
-func cmdClose(args []string) error {
-	fs, project := newFlags("close")
-	note := fs.String("note", "", "")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-	return setStatus(*project, pos, "closed", *note)
-}
-
-func cmdReopen(args []string) error {
-	fs, project := newFlags("reopen")
-	pos, err := parse(fs, args)
-	if err != nil {
-		return err
-	}
-	return setStatus(*project, pos, "open", "")
-}
-
-// setStatus closes or reopens entries. A closing note becomes its own entry
-// linked to them, so how something was resolved stays searchable.
-func setStatus(project string, prefixes []string, status, note string) error {
-	if len(prefixes) == 0 {
-		return fmt.Errorf("give at least one entry ID")
-	}
-	note = strings.TrimSpace(note)
-	if n := utf8.RuneCountInString(note); n > maxEntryRunes {
-		return fmt.Errorf("--note is %d characters (max %d): keep the closing note concise and add separate linked entries with --link", n, maxEntryRunes)
-	}
-	s, g, err := open(project, false)
-	if err != nil {
-		return err
-	}
-	defer s.Close()
-	var ids, titles, noteTags []string
-	for _, p := range prefixes {
-		id, err := s.Resolve(p)
-		if err != nil {
-			return err
-		}
-		e, err := s.Get(id)
-		if err != nil {
-			return err
-		}
-		ids, titles = append(ids, id), append(titles, e.Title)
-		for _, t := range e.Tags {
-			if !slices.Contains(noteTags, t) {
-				noteTags = append(noteTags, t)
-			}
-		}
-	}
-	closedBy := ""
-	if note != "" {
-		ne := Entry{
-			ID: newID(), TS: utc(now()), Project: g.project, Session: os.Getenv("CLAUDE_CODE_SESSION_ID"),
-			Author: defaultAuthor(), Kind: "log", Branch: g.branch, Commit: g.commit,
-			Title: "Closed: " + truncate(strings.Join(titles, "; "), 70), Body: note, Tags: noteTags, Closes: ids,
-		}
-		if err := s.Insert(ne); err != nil {
-			return err
-		}
-		if _, _, _, err := embedPending(s, ne.ID, false, false, true); err != nil {
-			return err
-		}
-		closedBy = ne.ID
-	}
-	if err := s.SetStatus(ids, status, closedBy); err != nil {
-		return err
-	}
-	for i, id := range ids {
-		fmt.Printf("%s  %s  %s\n", id, status, titles[i])
-	}
-	return nil
 }
 
 // cmdDoctor checks the journal, the built-in embedding model, mise shims
@@ -1414,7 +954,7 @@ func cmdDoctor(args []string) error {
 	upOn, upWhat, upHow := updateStatus()
 	row("update", upOn, upWhat, upHow)
 	if waiting > 0 {
-		fmt.Println("\nRun `jrnl reindex` to embed entries saved before the model was downloaded.")
+		fmt.Println("\nRun `jrnl reindex` to embed pending entries.")
 	}
 	return nil
 }
@@ -1425,6 +965,9 @@ func embedStatus() (bool, string) {
 	}
 	if _, err := embedTexts([]string{"jrnl doctor"}, false, false); err != nil {
 		return false, err.Error()
+	}
+	if bundledModel != nil {
+		return true, localModel + " bundled with jrnl (cache " + localDir() + ")"
 	}
 	return true, localModel + " in this binary (" + localDir() + ")"
 }

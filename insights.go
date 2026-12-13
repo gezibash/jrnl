@@ -136,16 +136,14 @@ type PortfolioInsights struct {
 }
 
 type insightsOpts struct {
-	all         bool
-	asJSON      bool
-	sections    map[string]bool
-	decMinSim   float64
-	bugMinSim   float64
-	echoDecSim  float64
-	echoBugSim  float64
-	stale       time.Duration
-	limit       int
-	ref         time.Time
+	sections   map[string]bool
+	decMinSim  float64
+	bugMinSim  float64
+	echoDecSim float64
+	echoBugSim float64
+	stale      time.Duration
+	limit      int
+	ref        time.Time
 }
 
 type rawEntry struct {
@@ -162,17 +160,16 @@ type loadedJournal struct {
 	linked  map[[2]string]bool
 }
 
-func cmdInsights(args []string) error {
-	fs, project := newFlags("insights")
+func (c *cli) cmdInsights(args []string) error {
+	fs, project := c.flags("insights")
 	f, limit := filterFlags(fs)
 	*limit = 5
 	all := fs.Bool("all", false, "")
-	asJSON := fs.Bool("json", false, "")
 	var sections multi
 	fs.Var(&sections, "section", "")
 	minSim := fs.Float64("min-sim", -1, "")
 	staleStr := fs.String("stale", "7d", "")
-	if _, err := parse(fs, args); err != nil {
+	if err := parseNoArgs(fs, args, limit); err != nil {
 		return err
 	}
 	if *limit <= 0 {
@@ -196,8 +193,6 @@ func cmdInsights(args []string) error {
 		}
 	}
 	opts := insightsOpts{
-		all:        *all,
-		asJSON:     *asJSON,
 		sections:   secSet,
 		decMinSim:  defaultDecisionMinSim,
 		bugMinSim:  defaultBugMinSim,
@@ -207,8 +202,8 @@ func cmdInsights(args []string) error {
 		limit:      *limit,
 		ref:        now(),
 	}
-	if *minSim >= 0 {
-		if *minSim <= 0 || *minSim > 1 {
+	if flagSet(fs, "min-sim") {
+		if math.IsNaN(*minSim) || *minSim <= 0 || *minSim > 1 {
 			return fmt.Errorf("--min-sim must be in (0, 1], not %g", *minSim)
 		}
 		opts.decMinSim = *minSim
@@ -217,12 +212,12 @@ func cmdInsights(args []string) error {
 		opts.echoBugSim = *minSim
 	}
 
-	if opts.all {
-		rep, err := buildPortfolioInsights(opts)
+	if *all {
+		rep, err := buildPortfolioInsights(opts, *f)
 		if err != nil {
 			return err
 		}
-		if opts.asJSON {
+		if c.json {
 			return writeJSON(os.Stdout, rep)
 		}
 		printPortfolioInsights(os.Stdout, rep, opts)
@@ -234,7 +229,7 @@ func cmdInsights(args []string) error {
 		return err
 	}
 	defer s.Close()
-	if err := resolveFilter(s, f, os.Getenv("CLAUDE_CODE_SESSION_ID")); err != nil {
+	if err := f.resolve(s, currentSession(), false); err != nil {
 		return err
 	}
 	j, err := loadJournalFromDB(g.project, s.db, f)
@@ -242,7 +237,7 @@ func cmdInsights(args []string) error {
 		return err
 	}
 	rep := analyzeProject(j, opts)
-	if opts.asJSON {
+	if c.json {
 		return writeJSON(os.Stdout, rep)
 	}
 	printProjectInsights(os.Stdout, rep, opts)
@@ -698,7 +693,10 @@ func findBugClusters(j *loadedJournal, idxs []int, minSim float64, limit int) []
 	return pairs
 }
 
-func buildPortfolioInsights(opts insightsOpts) (PortfolioInsights, error) {
+func buildPortfolioInsights(opts insightsOpts, filter Filter) (PortfolioInsights, error) {
+	if _, _, err := filter.where(); err != nil {
+		return PortfolioInsights{}, err
+	}
 	home := journalHome()
 	ents, err := os.ReadDir(home)
 	if errors.Is(err, os.ErrNotExist) {
@@ -725,17 +723,25 @@ func buildPortfolioInsights(opts insightsOpts) (PortfolioInsights, error) {
 		if _, err := os.Stat(dbPath); err != nil {
 			continue
 		}
-		db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
+		s, err := openLive(filepath.Dir(dbPath), "?mode=ro&_pragma=busy_timeout(5000)")
 		if err != nil {
 			continue
 		}
 		var ver int
-		if err := db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver < 5 {
-			db.Close()
+		if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver < 5 {
+			s.Close()
 			continue
 		}
-		j, lerr := loadJournalFromDB(name, db, nil)
-		db.Close()
+		f := filter
+		if err := f.resolve(s, currentSession(), true); err != nil {
+			s.Close()
+			if errors.Is(err, errNoSession) {
+				continue
+			}
+			return PortfolioInsights{}, fmt.Errorf("%s: %w", name, err)
+		}
+		j, lerr := loadJournalFromDB(name, s.db, &f)
+		s.Close()
 		if lerr != nil || len(j.entries) == 0 {
 			continue
 		}

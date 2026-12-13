@@ -328,6 +328,9 @@ func isTTY(f *os.File) bool {
 // when a cached newer release exists for the active channel, and refreshes the
 // cache in a detached background process once per 24 hours.
 func maybeNotifyUpdate(cmdName string) {
+	if bundledModel != nil {
+		return
+	}
 	switch cmdName {
 	case "update", "serve", "version", "--version", "help", "-h", "--help":
 		return
@@ -372,8 +375,11 @@ func spawnBackgroundUpdateCheck() {
 }
 
 func cmdUpdate(args []string) error {
+	if bundledModel != nil {
+		return fmt.Errorf("offline build: replace the binary to update jrnl")
+	}
 	fs := flag.NewFlagSet("update", flag.ContinueOnError)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage()) }
 	channelFlag := fs.String("channel", "", "")
 	check := fs.Bool("check", false, "")
 	yes := fs.Bool("yes", false, "")
@@ -539,6 +545,9 @@ func restartServerAfterUpdate(sock, newBin string) (bool, error) {
 }
 
 func updateStatus() (on bool, what, how string) {
+	if bundledModel != nil {
+		return false, "offline build", ""
+	}
 	if os.Getenv("JRNL_NO_UPDATE_CHECK") != "" {
 		return false, "disabled (JRNL_NO_UPDATE_CHECK)", ""
 	}

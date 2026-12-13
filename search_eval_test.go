@@ -2,9 +2,8 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -193,7 +192,7 @@ func TestSearchQuality(t *testing.T) {
 		{"superseded", "Cloudflare Workers AI reranking decision", "dec-new"},
 		{"superseded", "jrnl AI architecture decision", "dec-new"},
 
-		// 6. Unrelated negative queries (must NOT pass localGate)
+		// 6. Unrelated negative queries (must NOT pass fast search)
 		{"negative", "how to bake sourdough bread with starter", ""},
 		{"negative", "best hiking trails in the swiss alps", ""},
 		{"negative", "quarterly tax filing deadline for freelancers", ""},
@@ -217,8 +216,10 @@ func TestSearchQuality(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cands := idx.rank(tc.q, v[0], nil, "")
-		kept := gateCut(slices.Clone(cands), true, localGate, 5)
+		req := query{Q: tc.q, Limit: 5, MinScore: -1}
+		cands, _ := idx.searchCandidates(req, v[0], nil)
+		req.Fast = true
+		kept, _ := idx.searchCandidates(req, v[0], nil)
 		if tc.want == "" {
 			if len(kept) == 0 {
 				st.gatedOK++
@@ -269,6 +270,109 @@ func TestSearchQuality(t *testing.T) {
 		t.Errorf("search quality below bar: #1=%d/%d gated=%d/%d neg-clean=%d/%d",
 			totFirst, totPos, totGatedPos, totPos, totNegClean, totNeg)
 	}
+	t.Run("topic-overlap", func(t *testing.T) {
+		testTopicOverlap(t, s, idx, ids)
+	})
+}
+
+// Questions about an adjacent feature are harder to reject than questions
+// about baking. Measure the two kinds of error separately so that suppressing
+// useful answers cannot buy a better false-positive score.
+func testTopicOverlap(t *testing.T, s *Store, idx *memIndex, ids map[string]string) {
+	cases := []struct{ want, question string }{
+		{"auth-race", "Can two tabs using the same login cause a signout?"},
+		{"retry-policy", "How many times should the HTTP wrapper retry?"},
+		{"sqlite-wal", "WAL failure on a fresh database"},
+		{"dec-new", "Do I have to send my notes to a provider for semantic lookup?"},
+		{"stripe-refund", "How do we stop customers getting their money back twice?"},
+		{"gomlx-ram", "memory footprint after mass indexing"},
+		{"ios-zoom", "why did typing on my phone enlarge the page"},
+		{"mise-shim", "Which setting made each shell invocation faster?"},
+		{"git-worktree", "where do we find checkout metadata for linked repos"},
+		{"k8s-oom", "How did we bound memory when uploading exports?"},
+		{"dark-contrast", "gray cards text at night"},
+		{"cors-preflight", "why is OPTIONS unauthorized"},
+		{"dns-ttl", "how long should addresses be cached before moving servers"},
+		{"pg-vacuum", "event cleanup threshold"},
+		{"cache-stampede", "How do we avoid fetching a key many times concurrently?"},
+		{"rate-limit", "What quotas did we pick for abusive tenants"},
+		{"grpc-keepalive", "RPCs disconnect after several minutes of inactivity"},
+		{"css-100vh", "How did we make the bottom button visible in Safari?"},
+		{"flaky-fifo", "why did a CI job stall waiting to read from a pipe"},
+		{"ulid-sort", "how is the creation time encoded in record identifiers"},
+		{"porter-stem", "which normalization groups inflected words together"},
+		{"backup-vacuum", "Can I snapshot a SQLite database while it is being read?"},
+		{"build-simd", "GoMLX speedup on Mac"},
+		{"deadlock-tx", "database transactions upgrade race under concurrent writers"},
+		{"tls-pool", "why was the first request after a break slower"},
+		{"env-leak", "catch accidental credentials before git commit"},
+		{"canary-roll", "what fraction of users go on the experimental build first"},
+		{"", "we need localization for the login screen"},
+		{"", "Should I use GraphQL or REST for product recommendations?"},
+		{"", "How do we replicate SQLite on multiple machines?"},
+		{"", "OpenSearch vector shard count"},
+		{"", "How can I export coupon usage from Stripe?"},
+		{"", "memory needed to build a Linux kernel"},
+		{"", "support Android camera permissions in our app"},
+		{"", "what version managers do the CI runners support"},
+		{"", "How do we sign git tags for releases?"},
+		{"", "CSV comma escaping rules"},
+		{"", "What are the brand colors for our landing page?"},
+		{"", "where is the audit log for API access?"},
+		{"", "set up an MX record for our domain"},
+		{"", "How can we index the customer email address?"},
+		{"", "Which encryption algorithm do we use to sign JWTs?"},
+		{"", "Do we have a cache for user profile photos?"},
+		{"", "How do we trace gRPC requests in Jaeger?"},
+		{"", "Support the keyboard shortcut for submitting a payment"},
+		{"", "how many workers to use for CI"},
+		{"", "what is the name of the database schema for receipts"},
+		{"", "spell correction library for search"},
+		{"", "can I encrypt backups with a password"},
+		{"", "are floating point operations deterministic across targets"},
+		{"", "what SQLite version is supported?"},
+		{"", "Where do we set a trusted CA for the corporate proxy?"},
+		{"", "Which file contains the PagerDuty rotation?"},
+		{"", "how do we review a design before release?"},
+	}
+	embed := func(q string) ([]float32, error) {
+		v, err := local.embed([]string{formatQuery(q)}, false)
+		if err != nil {
+			return nil, err
+		}
+		return v[0], nil
+	}
+	var positive, answered, negative, leaks, returned int
+	for _, tc := range cases {
+		r := query{Q: tc.question, Fast: true, Limit: 5, MinScore: -1}
+		hits, warnings, err := rankHits(s, idx, r, embed)
+		if err != nil || len(warnings) != 0 {
+			t.Fatalf("%q: %v %v", r.Q, err, warnings)
+		}
+		returned += len(hits)
+		if tc.want == "" {
+			negative++
+			if len(hits) > 0 {
+				leaks++
+				t.Logf("unanswered %q matched %q", r.Q, hits[0].Entry.Title)
+			}
+			continue
+		}
+		id, ok := ids[tc.want]
+		if !ok {
+			t.Fatalf("missing seed %q", tc.want)
+		}
+		positive++
+		if slices.ContainsFunc(hits, func(h Hit) bool { return h.Entry.ID == id }) {
+			answered++
+		} else {
+			t.Logf("missed %q for %q", tc.want, r.Q)
+		}
+	}
+	t.Logf("fast answers=%d/%d unrelated hits=%d/%d notes=%d", answered, positive, leaks, negative, returned)
+	if answered < 20 || leaks > 6 {
+		t.Errorf("fast search regressed: %d answers (want at least 20), %d unrelated hits (want at most 6)", answered, leaks)
+	}
 }
 
 func TestSnippetCamelCase(t *testing.T) {
@@ -316,7 +420,7 @@ func TestHitsSetsMatchFile(t *testing.T) {
 	id := "01AAAAAAAAAAAAAAAAAAAAAAAA"
 	s.Insert(Entry{ID: id, TS: "2026-11-19T12:00:00Z", Project: "test", Kind: "bug",
 		Title: "Duplicate refunds", Body: "Missing idempotency header",
-		Files: []string{"internal/billing/webhook_processor.go"}})
+		Files: []string{"cmd/main.go", "internal/billing/webhook_processor.go"}})
 	hits, err := s.hits([]candidate{{id: id, score: 0.02, via: []string{"keyword"}}}, "webhook_processor.go")
 	if err != nil || len(hits) != 1 || hits[0].MatchFile != "internal/billing/webhook_processor.go" {
 		t.Fatalf("hits MatchFile = %+v %v", hits, err)
@@ -435,9 +539,7 @@ func TestRankEmptyFilterReturnsNil(t *testing.T) {
 // BenchmarkSearchRank measures vector + BM25 rank on a 20k-entry journal,
 // both unfiltered and narrowed by a filter to 50 entries.
 func BenchmarkSearchRank(b *testing.B) {
-	home := filepath.Join(os.TempDir(), "jrnl-search-bench-20k")
-	os.RemoveAll(home)
-	os.Setenv("JRNL_HOME", home)
+	b.Setenv("JRNL_HOME", b.TempDir())
 	s, err := Open("perf")
 	if err != nil {
 		b.Fatal(err)
@@ -487,4 +589,122 @@ func BenchmarkSearchRank(b *testing.B) {
 			idx.rank(benchQueries[i%len(benchQueries)], qvec, only50, "")
 		}
 	})
+}
+
+// Both entries mention the query. A repeated title should not overwhelm a
+// much closer semantic match. Unit vectors let this run without the model.
+func TestHybridSearchStrongSemanticMatch(t *testing.T) {
+	t.Setenv("JRNL_HOME", t.TempDir())
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, doc := range []struct {
+		id, title, body string
+		vec             []float32
+	}{
+		{"noise", "Session rotation", "Session rotation is on the agenda", []float32{0.6, 0.8}},
+		{"fix", "Logouts fixed", "Serialize rotation per session to prevent concurrent refreshes", []float32{1, 0}},
+	} {
+		if err := s.Insert(Entry{ID: doc.id, Title: doc.title, Body: doc.body}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetVec(doc.id, doc.vec, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, err := buildMemIndex(s, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hits, _, err := rankHits(s, idx, query{Q: "session rotation", Limit: 2}, func(string) ([]float32, error) { return []float32{1, 0}, nil })
+	if err != nil || len(hits) == 0 || hits[0].Entry.ID != "fix" {
+		t.Fatalf("wanted the relevant fix first, got %v, %v", hits, err)
+	}
+}
+
+func TestFilteredPrefixAcrossManyCompletions(t *testing.T) {
+	t.Setenv("JRNL_HOME", t.TempDir())
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for i := range 40 {
+		id := fmt.Sprintf("webhook%c%cx", 'a'+i/26, 'a'+i%26)
+		if err := s.Insert(Entry{ID: id, Title: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	idx, err := buildMemIndex(s, localID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range idx.ids {
+		hits := idx.rank("webhoo", nil, map[string]bool{id: true}, "")
+		if len(hits) != 1 || hits[0].id != id {
+			t.Fatalf("prefix missed %s within its filter", id)
+		}
+	}
+}
+
+// Synthetic unit vectors make weak and strong semantic matches reproducible
+// even in CI without a downloaded model.
+func TestFastSearchEvidence(t *testing.T) {
+	t.Setenv("JRNL_HOME", t.TempDir())
+	for _, tc := range []struct {
+		name              string
+		count             int
+		title, background string
+		sim, otherSim     float64
+		want              bool
+	}{
+		{"generic word only", 40, "Deployment notes", "Deployment updates", .61, .40, false},
+		{"specific word", 40, "Rollback notes", "Deployment updates", .61, .40, true},
+		{"similar background", 40, "Rollback notes", "Deployment updates", .61, .60, false},
+		{"no standout result", 40, "Rollback notes", "Deployment updates", .61, .57, false},
+		{"strong semantic match", 40, "Reverting a release", "Deployment updates", .80, .40, true},
+		{"small journal", 3, "Rollback notes", "Deployment updates", .61, .60, true},
+		{"rare complete query", 40, "Deployment rollback", "Deployment updates", .40, .39, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := Open(slug(tc.name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			for i := range tc.count {
+				title, sim := tc.background, tc.otherSim
+				if i == 0 {
+					title, sim = tc.title, tc.sim
+				}
+				id := fmt.Sprint(i)
+				if err := s.Insert(Entry{ID: id, Title: title}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.SetVec(id, []float32{float32(sim), float32(math.Sqrt(1 - sim*sim))}, "test"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			idx, err := buildMemIndex(s, "test")
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := query{Q: "deployment rollback", Fast: true, Limit: 5, MinScore: -1}
+			embed := func(string) ([]float32, error) { return []float32{1, 0}, nil }
+			hits, _, err := rankHits(s, idx, req, embed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want && (len(hits) == 0 || hits[0].Entry.ID != "0") || !tc.want && len(hits) > 0 {
+				t.Errorf("expected match=%t, got %d hits", tc.want, len(hits))
+			}
+			req.MinScore = .55
+			hits, _, err = rankHits(s, idx, req, embed)
+			if err != nil || len(hits) == 0 || hits[0].Entry.ID != "0" {
+				t.Errorf("explicit threshold missed the target: %v", err)
+			}
+		})
+	}
 }

@@ -692,6 +692,31 @@ func TestProjectBranchAndCommitFromGit(t *testing.T) {
 	if out := e.must("", "show", id2); !strings.Contains(out, `branch: "feat-x"`) {
 		t.Errorf("show in worktree:\n%s", out)
 	}
+	t.Run("changed paths belong to the caller's checkout", func(t *testing.T) {
+		e.t = t
+		old := firstID(e.must("Queue limits before rename", "add", "--tag", "git", "--file", "a.txt"))
+		fresh := firstID(e.must("Queue limits for new worker", "add", "--tag", "git", "--file", "000 unrelated.txt", "--file", "src/new job.go"))
+		other := firstID(e.must("Queue limits elsewhere", "add", "--tag", "git", "--file", "other/new job.go"))
+		git(wt, "mv", "a.txt", "renamed file.txt")
+		if err := os.Mkdir(filepath.Join(wt, "src"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		e.dir = filepath.Join(wt, "src")
+		if err := os.WriteFile(filepath.Join(e.dir, "new job.go"), []byte("package job"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"context", "--changed"}, {"search", "--changed", "--keyword", "queue"}, {"context", "--changed", "--literal", "Queue"}} {
+			out := e.must("", args...)
+			if !strings.Contains(out, old) || !strings.Contains(out, fresh) || strings.Contains(out, other) || !strings.Contains(out, "src/new job.go") {
+				t.Errorf("%v lost changed paths: %s", args, out)
+			}
+		}
+		e.dir = repo
+		if got := e.must("", "search", "--changed", "queue"); got != "" {
+			t.Errorf("clean checkout searched the whole project: %s", got)
+		}
+	})
+
 }
 
 func TestSupersedes(t *testing.T) {
@@ -1035,6 +1060,21 @@ func TestInsightsAllPortfolioAndEchoes(t *testing.T) {
 		t.Errorf("open_bugs = %+v, want proj-a open bug", got.OpenBugs)
 	}
 
+	filtered := e.must("", "insights", "--all", "--kind", "bug", "--status", "open", "--json")
+	var bugs PortfolioInsights
+	if err := json.Unmarshal([]byte(filtered), &bugs); err != nil || bugs.TotalEntries != 1 || len(bugs.Projects) != 1 || bugs.Projects[0].Project != "proj-a" || len(bugs.DecisionEchoes) != 0 {
+		t.Errorf("portfolio filters leaked other records: %d entries, %v", bugs.TotalEntries, err)
+	}
+	scoped := e.must("", "insights", "--all", "--exclude", "01pa0000000000000000000002", "--exclude", "01PB0000000000000000000001", "--json")
+	var remaining PortfolioInsights
+	if err := json.Unmarshal([]byte(scoped), &remaining); err != nil || remaining.TotalEntries != 2 || len(remaining.OpenBugs) != 0 {
+		t.Errorf("wrong portfolio exclusions: %d entries, %v", remaining.TotalEntries, err)
+	}
+	add("proj-c", Entry{ID: "01PC0000000000000000000001", TS: "2026-11-11T10:00:00Z", Kind: "log", Title: "Unrelated job"}, []float32{0, 0, 1, 0})
+	scoped = e.must("", "insights", "--all", "--exclude", "01pc", "--json")
+	if err := json.Unmarshal([]byte(scoped), &remaining); err != nil || remaining.TotalEntries != 4 {
+		t.Errorf("prefix should exclude within its own project: %d entries, %v", remaining.TotalEntries, err)
+	}
 	txt := e.must("", "insights", "--all")
 	for _, want := range []string{"proj-a", "proj-b", "Mise shims off PATH", "Staging RPC 403"} {
 		if !strings.Contains(txt, want) {
@@ -1306,6 +1346,32 @@ func TestServeAndQueryEndToEnd(t *testing.T) {
 		t.Errorf("CLI search via server:\n%s", out)
 	}
 
+	// Identical lookup words, different information needs. A hook must
+	// stay quiet when there is no count, just like POST /query.
+	v = url.Values{"project": {"test"}, "q": {"token refresh"}, "question": {"How many token refreshes failed?"}}
+	r, err = socketClient(sock).Get("http://jrnl/search?" + v.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 200 || len(b) != 0 {
+		t.Errorf("GET leaked a related note: %d %q", r.StatusCode, b)
+	}
+	if out := e.must("", "search", "--fast", "--json", "--question", v.Get("question"), v.Get("q")); !strings.Contains(out, "insufficient") || strings.Contains(out, login) {
+		t.Errorf("unexpected POST result: %s", out)
+	}
+	v.Set("question", "What failed after the token refresh?")
+	r, err = socketClient(sock).Get("http://jrnl/search?" + v.Encode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(r.Body)
+	r.Body.Close()
+	if r.StatusCode != 200 || !strings.HasPrefix(string(b), login) || !strings.Contains(string(b), "supported") {
+		t.Errorf("GET missed the answer: %d %q", r.StatusCode, b)
+	}
+
 	// Adding a similar decision suggests superseding the earlier one.
 	_, errOut, err := e.run("Keep jrnl air-gapped with only local built-in embeddings.", "add", "--kind", "decision", "--tag", "embeddings")
 	if err != nil {
@@ -1483,4 +1549,77 @@ func TestLocalResetDuringEmbedding(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+func TestRejectEmptyID(t *testing.T) {
+	e := newEnv(t)
+	id := firstID(e.must("", "add", "--tag", "test", "Keep this entry"))
+	if _, _, err := e.run("", "rm", ""); err == nil {
+		t.Error("rm accepted an empty ID")
+	}
+	e.must("", "show", id)
+}
+
+func TestConflictingLinks(t *testing.T) {
+	e := newEnv(t)
+	id := firstID(e.must("", "add", "--tag", "test", "Original entry"))
+	if _, _, err := e.run("", "add", "--tag", "test", "--link", id, "--supersedes", id[:12], "Conflicting entry"); err == nil {
+		t.Error("accepted two link types for the same target")
+	}
+	if strings.Contains(e.must("", "list"), "Conflicting entry") {
+		t.Error("conflicting entry was saved")
+	}
+}
+
+func TestNegativeSearchLimit(t *testing.T) {
+	e := newEnv(t)
+	e.must("", "add", "--tag", "test", "Original entry")
+	for _, mode := range []string{"--fast", "--newest"} {
+		_, stderr, err := e.run("", "search", mode, "--limit", "-1", "original")
+		if err == nil || !strings.Contains(stderr, "--limit") || strings.Contains(stderr, "panic:") {
+			t.Errorf("%s: expected a limit error, got %v %s", mode, err, stderr)
+		}
+	}
+}
+
+func TestRestoreWhileOpen(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("JRNL_HOME", e.home)
+	e.must("", "add", "--tag", "test", "Original entry")
+	backup := strings.TrimSpace(e.must("", "backup"))
+	s, err := Open("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := firstID(e.must("", "add", "--tag", "test", "Concurrent writer"))
+	_, stderr, err := e.run("", "restore", "--yes", backup)
+	s.Close()
+	if err == nil || !strings.Contains(stderr, "in use") {
+		t.Fatalf("expected restore to refuse an active journal, got %v %s", err, stderr)
+	}
+	e.must("", "show", id)
+	e.must("", "restore", "--yes", backup)
+	if _, _, err := e.run("", "show", id); err == nil {
+		t.Error("restore after close did not replace the journal")
+	}
+}
+
+func TestRestoreFutureSchema(t *testing.T) {
+	e := newEnv(t)
+	e.must("", "add", "--tag", "test", "Original entry")
+	backup := strings.TrimSpace(e.must("", "backup"))
+	db, err := sql.Open("sqlite", backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(fmt.Sprintf("PRAGMA user_version = %d", schemaVersion+1))
+	db.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := firstID(e.must("", "add", "--tag", "test", "Keep this entry"))
+	if _, _, err := e.run("", "restore", "--yes", backup); err == nil {
+		t.Error("restored an unsupported schema")
+	}
+	e.must("", "show", id)
 }

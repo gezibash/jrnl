@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"math"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -18,16 +19,22 @@ import (
 type memIndex struct {
 	ids        []string
 	docByID    map[string]int32
-	titleLower []string // lowercased title per doc, for phrase matching
+	titleLower []string   // lowercased title per doc, for phrase matching
+	titleTerms [][]string // distinct indexed terms per title
+	clues      []factClues
 	ts         []string // when each entry happened, for --newest and --oldest
 	postings   map[string][]posting
+	spellings  map[string]struct{} // original words before stemming
+	vocabulary []string            // sorted terms for prefix lookup
+	fileDocs   map[string][]int32  // repository path and basename
 	docLen     []int32
 	norm       []float32 // BM25's length factor per entry: k1*(1-b+b*len/avg)
 	totalLen   int64
-	maxRowid   int64  // entries' last rowid, to add new entries alone
-	deletedGen int64  // meta.deleted_gen when built, to spot deletes in O(1)
-	linksGen   int64  // meta.links_gen when superseded was synced
-	superseded []bool // doc has an incoming supersedes link
+	maxRowid   int64             // entries' last rowid, to add new entries alone
+	deletedGen int64             // meta.deleted_gen when built, to spot deletes in O(1)
+	linksGen   int64             // meta.links_gen when links were synced
+	superseded []bool            // doc has an incoming supersedes link
+	followups  map[int32][]int32 // note -> entries explicitly citing it with --link
 
 	// Vectors made by embedder, at most one per entry: row i belongs to
 	// entry vecDoc[i] and is vecs[i*dim:(i+1)*dim] times scale[i]. int8
@@ -56,6 +63,7 @@ type posting struct {
 type rankScratch struct {
 	scores    []float32
 	matched   []uint16
+	specific  []bool
 	sims      []float32
 	allow     []bool
 	allowDocs []int32
@@ -74,6 +82,8 @@ func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
 	m := &memIndex{
 		docByID:    map[string]int32{},
 		postings:   map[string][]posting{},
+		spellings:  map[string]struct{}{},
+		fileDocs:   map[string][]int32{},
 		embedder:   embedder,
 		deletedGen: gen,
 		linksGen:   -1,
@@ -81,8 +91,28 @@ func buildMemIndex(s *Store, embedder string) (*memIndex, error) {
 	return m, m.addSince(s)
 }
 
-// addSince adds the entry rows written after the last one indexed.
+// A link edit or completed embedding can change search results even when
+// no new entries were written.
 func (m *memIndex) addSince(s *Store) error {
+	// Read the generation before indexing entries. If a linked entry
+	// commits during the scan, the next refresh must still see the edit.
+	var gen int64
+	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'links_gen'`).Scan(&gen); err != nil {
+		return err
+	}
+	if err := m.indexNewEntries(s); err != nil {
+		return err
+	}
+	if gen != m.linksGen {
+		if err := m.syncLinks(s); err != nil {
+			return err
+		}
+		m.linksGen = gen
+	}
+	return m.loadVecs(s)
+}
+
+func (m *memIndex) indexNewEntries(s *Store) error {
 	cold := len(m.ids) == 0
 	rows, err := s.db.Query(`SELECT rowid, id, title, body, ts FROM entries WHERE rowid > ? ORDER BY rowid`, m.maxRowid)
 	if err != nil {
@@ -106,7 +136,7 @@ func (m *memIndex) addSince(s *Store) error {
 	}
 	nNew := len(ids)
 	if nNew == 0 {
-		return m.syncSuperseded(s)
+		return nil
 	}
 
 	baseDoc := int32(len(m.ids))
@@ -139,9 +169,12 @@ func (m *memIndex) addSince(s *Store) error {
 		return err
 	}
 
+	m.clues = append(m.clues, make([]factClues, nNew)...)
+	m.titleTerms = append(m.titleTerms, make([][]string, nNew)...)
 	docs := make([]docTerms, nNew)
+	var spellingMu sync.Mutex
 	parallel(nNew, 256, func(lo, hi int) {
-		cache := make(map[string]string, 512)
+		cache := make(tokenCache, 512)
 		buf := make([]weightedTok, 0, 256)
 		for i := lo; i < hi; i++ {
 			buf = buf[:0]
@@ -149,26 +182,58 @@ func (m *memIndex) addSince(s *Store) error {
 			if strings.HasPrefix(bodies[i], titles[i]) {
 				tw = 2 // avoid 4x counting words already in line 1 of body
 			}
-			buf = appendTokens(buf, titles[i], tw, cache)
-			buf = appendTokens(buf, bodies[i], 1, cache)
+			clues := &m.clues[int(baseDoc)+i]
+			buf = appendTokens(buf, titles[i], tw, cache, clues)
+			// Use the same identifier splitting and stemming for title
+			// evidence as for the rest of the index.
+			title := make([]string, 0, len(buf))
+			for _, tok := range buf {
+				if !slices.Contains(title, tok.t) {
+					title = append(title, tok.t)
+				}
+			}
+			m.titleTerms[int(baseDoc)+i] = title
+			buf = appendTokens(buf, bodies[i], 1, cache, clues)
 			for _, tag := range docTags[i] {
-				buf = appendTokens(buf, tag, 3, cache)
+				buf = appendTokens(buf, tag, 3, cache, nil)
 			}
 			for _, path := range docFiles[i] {
-				buf = appendTokens(buf, path, 2, cache)
+				buf = appendTokens(buf, path, 2, cache, nil)
 			}
 			docs[i] = packWeightedTerms(buf)
 		}
+		spellingMu.Lock()
+		for word := range cache {
+			if len(word) >= 4 && len(word) <= 25 && plainWord(word) && !stopwords[word] {
+				m.spellings[word] = struct{}{}
+			}
+		}
+		spellingMu.Unlock()
 	})
 
+	oldTerms := len(m.vocabulary)
 	m.docLen = slices.Grow(m.docLen, nNew)
 	for i, d := range docs {
 		doc := baseDoc + int32(i)
 		for j, t := range d.terms {
-			m.postings[t] = append(m.postings[t], posting{doc, d.tf[j]})
+			ps := m.postings[t]
+			if len(ps) == 0 {
+				m.vocabulary = append(m.vocabulary, t)
+			}
+			m.postings[t] = append(ps, posting{doc, d.tf[j]})
+		}
+		for _, path := range docFiles[i] {
+			key := fileKey(path)
+			m.addFileDoc(key, doc)
+			if slash := strings.LastIndexByte(key, '/'); slash >= 0 {
+				m.addFileDoc(key[slash+1:], doc)
+			}
 		}
 		m.docLen = append(m.docLen, d.n)
 		m.totalLen += int64(d.n)
+	}
+	if len(m.vocabulary) != oldTerms {
+		slices.Sort(m.vocabulary)
 	}
 	avg := float64(m.totalLen) / float64(len(m.ids))
 	if cap(m.norm) < len(m.ids) {
@@ -179,10 +244,7 @@ func (m *memIndex) addSince(s *Store) error {
 	for i, n := range m.docLen {
 		m.norm[i] = float32(bm25k1 * (1 - bm25b + bm25b*float64(n)/avg))
 	}
-	if err := m.syncSuperseded(s); err != nil {
-		return err
-	}
-	return m.loadVecs(s)
+	return nil
 }
 
 func (m *memIndex) loadFieldRows(s *Store, table, col string, cold bool, baseDoc int32, ids []string, nNew int) ([][]string, error) {
@@ -229,46 +291,43 @@ func (m *memIndex) loadFieldRows(s *Store, table, col string, cold bool, baseDoc
 	return out, nil
 }
 
-// syncSuperseded updates superseded flags whenever links_gen advances.
-func (m *memIndex) syncSuperseded(s *Store) error {
-	var gen int64
-	if err := s.db.QueryRow(`SELECT v FROM meta WHERE k = 'links_gen'`).Scan(&gen); err != nil {
-		return err
-	}
-	if gen == m.linksGen && len(m.superseded) == len(m.ids) {
-		return nil
-	}
-	if cap(m.superseded) < len(m.ids) {
-		m.superseded = make([]bool, len(m.ids))
-	} else {
-		m.superseded = m.superseded[:len(m.ids)]
-		clear(m.superseded)
-	}
-	rows, err := s.db.Query(`SELECT DISTINCT dst FROM links WHERE type = 'supersedes'`)
+// syncLinks loads both kinds of ranking evidence from one SQLite snapshot.
+// Closing links are historical after a reopen. Context checks those against
+// the live task instead of counting them as endorsements.
+func (m *memIndex) syncLinks(s *Store) error {
+	clear(m.superseded)
+	m.followups = make(map[int32][]int32)
+	rows, err := s.db.Query(`SELECT src, dst, type FROM links WHERE type IN ('supersedes','relates')`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var dst string
-		if err := rows.Scan(&dst); err != nil {
+		var src, dst, kind string
+		if err := rows.Scan(&src, &dst, &kind); err != nil {
 			return err
 		}
-		if doc, ok := m.docByID[dst]; ok {
-			m.superseded[doc] = true
+		from, srcOK := m.docByID[src]
+		to, dstOK := m.docByID[dst]
+		if !srcOK || !dstOK || from == to {
+			continue
+		}
+		if kind == "supersedes" {
+			m.superseded[to] = true
+		} else {
+			m.followups[to] = append(m.followups[to], from)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	m.linksGen = gen
-	return nil
+	return rows.Err()
 }
 
 // loadVecs reads stored vectors for entries that have none yet. On a cold
 // build it scans all vectors in one query; on incremental updates it fetches
 // only the missing entry IDs by primary key.
 func (m *memIndex) loadVecs(s *Store) error {
+	if m.embedder == "" {
+		return nil // standalone --keyword search
+	}
 	var want []string
 	for doc, ok := range m.has {
 		if !ok {
@@ -425,7 +484,7 @@ func (m *memIndex) current(s *Store) (bool, error) {
 // appendTokens extracts lowercased, Porter-stemmed runs of letters and digits
 // from text into dst with the given field weight, also indexing camelCase and
 // digit-boundary sub-tokens for ASCII identifiers.
-func appendTokens(dst []weightedTok, text string, weight int32, cache map[string]string) []weightedTok {
+func appendTokens(dst []weightedTok, text string, weight int32, cache tokenCache, clues *factClues) []weightedTok {
 	var low [64]byte
 	for i := 0; i < len(text); {
 		c := text[i]
@@ -454,9 +513,12 @@ func appendTokens(dst []weightedTok, text string, weight int32, cache map[string
 			}
 			word := text[start:i]
 			full := stemCached(word, asciiOnly, &low, cache)
-			dst = append(dst, weightedTok{full, weight})
+			dst = append(dst, weightedTok{full.term, weight})
+			if clues != nil {
+				*clues |= full.clues | contextualClue(full.term, text[:start], word, text[i:])
+			}
 			if asciiOnly {
-				dst = appendSubTokens(dst, word, full, weight, &low, cache)
+				dst = appendSubTokens(dst, word, full.term, weight, &low, cache)
 			}
 			continue
 		}
@@ -481,7 +543,7 @@ func appendTokens(dst []weightedTok, text string, weight int32, cache map[string
 				i += sz
 			}
 		}
-		dst = append(dst, weightedTok{stemCached(text[start:i], false, &low, cache), weight})
+		dst = append(dst, weightedTok{stemCached(text[start:i], false, &low, cache).term, weight})
 	}
 	return dst
 }
@@ -489,12 +551,12 @@ func appendTokens(dst []weightedTok, text string, weight int32, cache map[string
 // appendSubTokens splits ASCII identifiers at camelCase, acronym (HTTPServer ->
 // HTTP + Server), and letter/digit boundaries so multi-word queries match
 // code identifiers without splitting queries.
-func appendSubTokens(dst []weightedTok, word, full string, weight int32, low *[64]byte, cache map[string]string) []weightedTok {
+func appendSubTokens(dst []weightedTok, word, full string, weight int32, low *[64]byte, cache tokenCache) []weightedTok {
 	forEachSubSplit(word, func(seg string) {
 		if len(seg) < 2 {
 			return
 		}
-		t := stemCached(seg, true, low, cache)
+		t := stemCached(seg, true, low, cache).term
 		if t == full || stopwords[t] {
 			return
 		}
@@ -534,7 +596,16 @@ func isASCIIWord(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-func stemCached(w string, asciiOnly bool, low *[64]byte, cache map[string]string) string {
+// Each worker only has to stem and classify a distinct word once.
+type tokenCache map[string]indexedToken
+
+type indexedToken struct {
+	term  string
+	clues factClues
+}
+
+func stemCached(w string, asciiOnly bool, low *[64]byte, cache tokenCache) indexedToken {
+	var raw string
 	if asciiOnly && len(w) <= len(low) {
 		n := len(w)
 		for i := range n {
@@ -547,37 +618,16 @@ func stemCached(w string, asciiOnly bool, low *[64]byte, cache map[string]string
 		if t, ok := cache[string(low[:n])]; ok {
 			return t
 		}
-		raw := string(low[:n])
-		t := stem(raw)
-		cache[raw] = t
-		return t
+		raw = string(low[:n])
+	} else {
+		raw = strings.ToLower(w)
+		if t, ok := cache[raw]; ok {
+			return t
+		}
 	}
-	raw := strings.ToLower(w)
-	if t, ok := cache[raw]; ok {
-		return t
-	}
-	t := stem(raw)
+	t := indexedToken{stem(raw), wordClue(raw)}
 	cache[raw] = t
 	return t
-}
-
-// eachTerm calls fn with each indexed term of text: lowercased runs of
-// letters and digits, Porter-stemmed.
-func eachTerm(text string, fn func(string)) {
-	start := -1
-	for i, r := range text {
-		word := unicode.IsLetter(r) || unicode.IsDigit(r)
-		if word && start < 0 {
-			start = i
-		}
-		if !word && start >= 0 {
-			fn(stem(strings.ToLower(text[start:i])))
-			start = -1
-		}
-	}
-	if start >= 0 {
-		fn(stem(strings.ToLower(text[start:])))
-	}
 }
 
 // queryTerms are the distinct terms of q, without stopwords.
@@ -612,8 +662,176 @@ func queryTerms(q string) []string {
 	return terms
 }
 
-// rank fuses BM25F keyword ranks with vector ranks (reciprocal rank fusion)
-// and returns every candidate, best first, without loading any entry.
+// Accept locations copied from compilers, editors and source links.
+// Literal search bypasses normalization and still searches the raw text.
+var lineSuffix = regexp.MustCompile(`(:[0-9]+(:[0-9]+)?|#L[0-9]+(-L?[0-9]+)?)$`)
+
+func fileReference(q string) string {
+	q = strings.TrimPrefix(strings.TrimSpace(q), "./")
+	if strings.ContainsAny(q, ":#") {
+		q = lineSuffix.ReplaceAllString(q, "")
+	}
+	return q
+}
+
+func fileKey(q string) string { return strings.ToLower(fileReference(q)) }
+
+func (m *memIndex) addFileDoc(key string, doc int32) {
+	docs := m.fileDocs[key]
+	if key != "" && (len(docs) == 0 || docs[len(docs)-1] != doc) {
+		m.fileDocs[key] = append(docs, doc)
+	}
+}
+
+// For a pasted identifier with no whole-word match, try the words in it.
+// Keep exact identifiers intact when present (HTTPServer is more specific
+// than the union of every HTTP entry and every server entry).
+func identifierTerms(q string) []string {
+	for i := range len(q) {
+		if !isASCIIWord(q[i]) {
+			return nil
+		}
+	}
+	var parts []string
+	forEachSubSplit(q, func(seg string) {
+		if len(seg) < 2 {
+			return
+		}
+		w := strings.ToLower(seg)
+		if t := stem(w); !stopwords[w] && !slices.Contains(parts, t) {
+			parts = append(parts, t)
+		}
+	})
+	if len(parts) < 2 {
+		return nil
+	}
+	return parts
+}
+
+func (sc *rankScratch) reset(nDocs int) {
+	if cap(sc.scores) < nDocs {
+		sc.scores = make([]float32, nDocs)
+		sc.matched = make([]uint16, nDocs)
+		sc.specific = make([]bool, nDocs)
+		sc.sims = make([]float32, nDocs)
+		sc.allow = make([]bool, nDocs)
+		sc.prefSeen = make([]uint16, nDocs)
+	} else {
+		sc.scores = sc.scores[:nDocs]
+		sc.matched = sc.matched[:nDocs]
+		sc.specific = sc.specific[:nDocs]
+		clear(sc.specific)
+		sc.sims = sc.sims[:nDocs]
+		sc.allow = sc.allow[:nDocs]
+		sc.prefSeen = sc.prefSeen[:nDocs]
+		clear(sc.scores)
+		clear(sc.matched)
+	}
+}
+
+func hasPosting(ps []posting, allow []bool) bool {
+	if allow == nil {
+		return len(ps) > 0
+	}
+	return slices.ContainsFunc(ps, func(p posting) bool { return allow[p.doc] })
+}
+
+// scoreWords fills per-document BM25 scores and counts distinct terms.
+// Prefix completions contribute to score individually, but can satisfy
+// their query term only once per document.
+func (m *memIndex) scoreWords(q string, allow []bool, sc *rankScratch) (terms, uncommon []string, rare bool) {
+	terms = queryTerms(q)
+	if len(terms) == 1 && !hasPosting(m.postings[terms[0]], allow) {
+		if split := identifierTerms(q); len(split) > 0 {
+			terms = split
+		}
+	}
+	n := float64(len(m.ids))
+	rareDF := max(1, rareShare*n)
+	score := func(ps []posting, weight float32, stamp uint16) {
+		df := float64(len(ps))
+		idf := float32(math.Log((n-df+0.5)/(df+0.5) + 1))
+		w := weight * idf * (bm25k1 + 1)
+		for _, p := range ps {
+			if allow != nil && !allow[p.doc] {
+				continue
+			}
+			tf := float32(p.tf)
+			sc.scores[p.doc] += w * tf / (tf + m.norm[p.doc])
+			if stamp == 0 {
+				if df <= rareDF {
+					sc.specific[p.doc] = true
+				}
+			} else {
+				if sc.prefSeen[p.doc] == stamp {
+					continue
+				}
+				sc.prefSeen[p.doc] = stamp
+			}
+			sc.matched[p.doc]++
+		}
+	}
+	prefCleared := false
+	for ti, t := range terms {
+		ps := m.postings[t]
+		if hasPosting(ps, allow) {
+			if float64(len(ps)) <= rareDF {
+				rare = true
+			} else if len(ps) <= len(m.ids)/8 {
+				uncommon = append(uncommon, t)
+			}
+			score(ps, 1, 0)
+			continue
+		}
+		if len(t) < 4 {
+			continue
+		}
+		if !prefCleared {
+			clear(sc.prefSeen)
+			prefCleared = true
+		}
+		start, _ := slices.BinarySearch(m.vocabulary, t)
+		totalDF := 0
+		for _, k := range m.vocabulary[start:] {
+			if !strings.HasPrefix(k, t) {
+				break
+			}
+			pps := m.postings[k]
+			totalDF += len(pps)
+			score(pps, 0.7, uint16(ti+1))
+		}
+		if totalDF > 0 && float64(totalDF) <= rareDF {
+			rare = true
+		}
+	}
+	return terms, uncommon, rare
+}
+
+// nearest fills cosine similarities for the current scope. With a sparse
+// filter no other scores are touched, so the heap must use that scope too.
+func (m *memIndex) nearest(qvec, sims []float32, allow []bool, allowDocs []int32, limit int) []int32 {
+	if len(qvec) != m.dim || len(m.vecDoc) == 0 {
+		return nil
+	}
+	if allow == nil || len(allowDocs) >= len(m.vecDoc)/4 {
+		clear(sims)
+		m.similaritiesInto(sims, qvec, allow)
+		return topK(sims, limit)
+	}
+	var buf [512]int8
+	q8, scale := quantizeQuery(buf[:0], qvec)
+	for _, doc := range allowDocs {
+		sims[doc] = 0
+		if row := m.docVec[doc]; row >= 0 {
+			i := int(row) * m.dim
+			sims[doc] = scale * m.scale[row] * float32(dot8(q8, m.vecs[i:i+m.dim]))
+		}
+	}
+	return topKDocs(sims, allowDocs, limit)
+}
+
+// rank combines BM25, cosine similarity and explicit follow-up links.
+// It returns every candidate, best first, without loading any entry.
 // qvec may be nil: then only keywords are used. only, when not nil, holds
 // the entries a filter allows.
 //
@@ -621,6 +839,13 @@ func queryTerms(q string) []string {
 // happen": keyword candidates are then taken in date order, with all terms
 // required if any entry has them all.
 func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order string) []candidate {
+	return m.rankLimit(q, qvec, only, order, kwCandidates)
+}
+
+// A larger result request may need more than the usual fusion shortlists.
+// Never allocate based on an untrusted --limit before bounding it to the
+// size of the journal.
+func (m *memIndex) rankLimit(q string, qvec []float32, only map[string]bool, order string, limit int) []candidate {
 	nDocs := len(m.ids)
 	if nDocs == 0 || (only != nil && len(only) == 0) {
 		return nil
@@ -628,21 +853,7 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 
 	sc := rankPool.Get().(*rankScratch)
 	defer rankPool.Put(sc)
-	if cap(sc.scores) < nDocs {
-		sc.scores = make([]float32, nDocs)
-		sc.matched = make([]uint16, nDocs)
-		sc.sims = make([]float32, nDocs)
-		sc.allow = make([]bool, nDocs)
-		sc.prefSeen = make([]uint16, nDocs)
-	} else {
-		sc.scores = sc.scores[:nDocs]
-		sc.matched = sc.matched[:nDocs]
-		sc.sims = sc.sims[:nDocs]
-		sc.allow = sc.allow[:nDocs]
-		sc.prefSeen = sc.prefSeen[:nDocs]
-		clear(sc.scores)
-		clear(sc.matched)
-	}
+	sc.reset(nDocs)
 
 	var allow []bool
 	var allowDocs []int32
@@ -658,190 +869,214 @@ func (m *memIndex) rank(q string, qvec []float32, only map[string]bool, order st
 				}
 			}
 		}
+		if len(allowDocs) < nDocs/4 || len(allowDocs) < len(m.vecDoc)/4 {
+			slices.Sort(allowDocs)
+		}
 		sc.allowDocs = allowDocs
 		if len(allowDocs) == 0 {
 			return nil
 		}
 	}
 
-	cands := make([]candidate, 0, kwCandidates+vecCandidates)
-	candDocs := make([]int32, 0, kwCandidates+vecCandidates)
+	if only != nil {
+		limit = min(limit, len(allowDocs))
+	}
+	words := min(nDocs, max(kwCandidates, limit))
+	vectors := min(nDocs, max(vecCandidates, limit))
+	capacity := min(nDocs, words+vectors)
+	cands := make([]candidate, 0, capacity)
+	candDocs := make([]int32, 0, capacity)
+	// Linear lookup wins for short lists. Avoid quadratic merging when
+	// exporting hundreds of matches from different sources.
+	var positions map[int32]int
+	if words > kwCandidates {
+		positions = make(map[int32]int, capacity)
+	}
 	get := func(doc int32) int {
-		for i, d := range candDocs {
-			if d == doc {
+		if positions != nil {
+			if i, found := positions[doc]; found {
 				return i
 			}
+			positions[doc] = len(cands)
+		} else if i := slices.Index(candDocs, doc); i >= 0 {
+			return i
 		}
 		candDocs = append(candDocs, doc)
-		cands = append(cands, candidate{id: m.ids[doc]})
+		cands = append(cands, candidate{id: m.ids[doc], doc: doc})
 		return len(cands) - 1
 	}
 
-	terms := queryTerms(q)
+	terms, uncommon, rare := m.scoreWords(q, allow, sc)
+	var bestBM float32
 	if len(terms) > 0 {
-		n := float64(nDocs)
 		scores, matched := sc.scores, sc.matched
-		prefCleared := false
-		rare := false
-		for ti, t := range terms {
-			ps := m.postings[t]
-			if len(ps) > 0 {
-				if float64(len(ps)) <= max(1, rareShare*n) {
-					rare = true
-				}
-				idf := float32(math.Log((n-float64(len(ps))+0.5)/(float64(len(ps))+0.5) + 1))
-				w := idf * (bm25k1 + 1)
-				for _, p := range ps {
-					if allow != nil && !allow[p.doc] {
-						continue
-					}
-					tf := float32(p.tf)
-					scores[p.doc] += w * tf / (tf + m.norm[p.doc])
-					matched[p.doc]++
-				}
-				continue
-			}
-			if len(t) < 4 {
-				continue
-			}
-			// Prefix fallback for partial/abbreviated terms when exact lookup misses.
-			if !prefCleared {
-				clear(sc.prefSeen)
-				prefCleared = true
-			}
-			stamp := uint16(ti + 1)
-			hits := 0
-			totalDF := 0
-			for k, pps := range m.postings {
-				if !strings.HasPrefix(k, t) {
-					continue
-				}
-				totalDF += len(pps)
-				idf := float32(math.Log((n-float64(len(pps))+0.5)/(float64(len(pps))+0.5) + 1))
-				w := 0.7 * idf * (bm25k1 + 1)
-				for _, p := range pps {
-					if allow != nil && !allow[p.doc] {
-						continue
-					}
-					tf := float32(p.tf)
-					scores[p.doc] += w * tf / (tf + m.norm[p.doc])
-					if sc.prefSeen[p.doc] != stamp {
-						sc.prefSeen[p.doc] = stamp
-						matched[p.doc]++
-					}
-				}
-				hits++
-				if hits >= 16 {
-					break
-				}
-			}
-			if totalDF > 0 && float64(totalDF) <= max(1, rareShare*n) {
-				rare = true
-			}
-		}
 		var top []int32
 		if order == "" {
 			if allow != nil && len(allowDocs) < nDocs/4 {
-				top = topKDocs(scores, allowDocs, kwCandidates)
+				top = topKDocs(scores, allowDocs, words)
 			} else {
-				top = topK(scores, kwCandidates)
+				top = topK(scores, words)
 			}
 		} else {
-			top = m.byDate(matched, len(terms), order == "oldest", allowDocs)
+			top = m.byDate(matched, len(terms), order == "oldest", allowDocs, words)
 		}
-		for rank, doc := range top {
+		for _, doc := range top {
 			ci := get(doc)
-			cands[ci].score += 1.0 / float64(rrfK+rank+1)
 			cands[ci].via = append(cands[ci].via, "keyword")
-			if rare && order == "" && int(matched[doc]) == len(terms) {
-				cands[ci].allTerms = true
-			}
+			bestBM = max(bestBM, scores[doc])
 		}
 	}
 
-	if qvec != nil && len(qvec) == m.dim && len(m.vecDoc) > 0 {
-		if allow != nil && len(allowDocs) < len(m.vecDoc)/4 {
-			// Sparse filter: compute dot8 only for allowed entries instead of
-			// scanning every vector in the index.
-			var q8buf [512]int8
-			q8, qScale := quantizeQuery(q8buf[:0], qvec)
-			dim := m.dim
-			var hbuf [vecCandidates]scored
-			h := hbuf[:0]
-			for _, doc := range allowDocs {
-				row := m.docVec[doc]
-				if row < 0 {
-					continue
-				}
-				sim := qScale * m.scale[row] * float32(dot8(q8, m.vecs[int(row)*dim:(int(row)+1)*dim]))
-				if sim <= 0 {
-					continue
-				}
-				if len(h) < vecCandidates {
-					h = heapPush(h, scored{doc, sim})
-				} else if sim > h[0].v {
-					h[0] = scored{doc, sim}
-					siftDown(h, 0)
-				}
+	// A filename is explicit evidence, even if common tokens like "go"
+	// displaced its attachment from the BM25 shortlist. Prefer recent
+	// attachments when many entries mention the same file.
+	if docs := m.fileDocs[fileKey(q)]; len(docs) > 0 {
+		selected := make([]int32, 0, len(docs))
+		for _, doc := range docs {
+			if allow == nil || allow[doc] {
+				selected = append(selected, doc)
 			}
-			var orderBuf [vecCandidates]scored
-			top := sortPopped(h, orderBuf[:len(h)])
-			for rank, s := range top {
-				ci := get(s.i)
-				cands[ci].score += 1.0 / float64(rrfK+rank+1)
-				cands[ci].via = append(cands[ci].via, "vector")
-				cands[ci].sim = s.v
+		}
+		for _, doc := range m.datedDocs(selected, order == "oldest", words) {
+			ci := get(doc)
+			// File matches are lexical. Keep the established keyword/vector
+			// output and report the matched path separately in MatchFile.
+			if len(cands[ci].via) == 0 {
+				cands[ci].via = []string{"keyword"}
 			}
-		} else {
-			clear(sc.sims)
-			m.similaritiesInto(sc.sims, qvec, allow)
-			for rank, doc := range topK(sc.sims, vecCandidates) {
-				ci := get(doc)
-				cands[ci].score += 1.0 / float64(rrfK+rank+1)
-				cands[ci].via = append(cands[ci].via, "vector")
-				cands[ci].sim = sc.sims[doc]
-			}
+			cands[ci].exactFile = true
 		}
 	}
 
-	if order == "" && len(cands) > 0 {
-		if len(terms) >= 2 && len(terms) <= 6 {
-			if qLow := strings.TrimSpace(strings.ToLower(q)); qLow != "" {
-				for i, doc := range candDocs {
-					if strings.Contains(m.titleLower[doc], qLow) {
-						cands[i].score += 0.008
-					}
-				}
-			}
-		}
-		if len(terms) >= 2 {
-			matched := sc.matched
-			for i, doc := range candDocs {
-				if int(matched[doc]) == len(terms) {
-					cands[i].score += 0.003
-				}
-			}
-		}
-		for i, doc := range candDocs {
-			if int(doc) < len(m.superseded) && m.superseded[doc] {
-				cands[i].score *= 0.65
-			}
-		}
+	nearest := m.nearest(qvec, sc.sims, allow, allowDocs, vectors)
+	for rank, doc := range nearest {
+		ci := get(doc)
+		cands[ci].via = append(cands[ci].via, "vector")
+		cands[ci].vectorRank = rank + 1
 	}
 
-	sort.Slice(cands, func(i, j int) bool {
-		if cands[i].score != cands[j].score {
-			return cands[i].score > cands[j].score
+	phrase := strings.ToLower(strings.TrimSpace(q))
+	for i := range cands {
+		c := &cands[i]
+		doc := c.doc
+		c.matched = int(sc.matched[doc])
+		c.complete = len(terms) > 0 && c.matched == len(terms)
+		c.allTerms = rare && c.complete
+		c.pending = !m.has[doc]
+		c.specific = sc.specific[doc]
+		if bestBM > 0 {
+			c.score = float64(sc.scores[doc] / bestBM)
 		}
-		return cands[i].id > cands[j].id // newer first on ties
-	})
+		if len(nearest) > 0 {
+			// Normalize BM25 against the best in-scope document. A word
+			// match can settle a close call without eclipsing a much
+			// stronger semantic result. Pending notes have no cosine yet.
+			c.score *= keywordWeight
+			if c.pending {
+				c.score += float64(keywordFloor)
+			} else {
+				// A keyword hit need not be a top vector neighbor. Its
+				// measured cosine still counts for --min-score and JSON.
+				c.sim = sc.sims[doc]
+				c.score += float64(c.sim)
+			}
+		}
+		if c.matched > 0 {
+			c.scoreTitle(m.titleLower[doc], phrase, m.titleTerms[doc], terms, uncommon)
+		}
+		if c.allTerms {
+			c.score += .05
+		}
+		if c.exactFile {
+			c.score += 2
+		}
+		if m.superseded[doc] {
+			c.score *= .65
+		}
+	}
+	assessMatches(cands, len(nearest) > 0, len(terms))
+	m.checkQuestion(q, cands, allow)
+	sortCandidates(cands)
+	if order == "" {
+		m.rankFollowups(cands)
+	}
 	return cands
+}
+
+// Cap the boost at three terms so a long title cannot overwhelm a more
+// relevant semantic match.
+func (c *candidate) scoreTitle(title, phrase string, titleTerms, terms, uncommon []string) {
+	for _, t := range titleTerms {
+		if slices.Contains(terms, t) {
+			c.titleMatches++
+			c.specific = c.specific || slices.Contains(uncommon, t)
+		}
+	}
+	c.score += .01 * float64(min(3, c.titleMatches))
+	if title == phrase {
+		c.score += .02
+		c.titleExact = true
+	} else if c.titleMatches > 1 && strings.Contains(title, phrase) {
+		c.score += .01
+		c.titlePhrase = true
+	}
+}
+
+func sortCandidates(cs []candidate) {
+	sort.Slice(cs, func(i, j int) bool {
+		if cs[i].score != cs[j].score {
+			return cs[i].score > cs[j].score
+		}
+		return cs[i].id > cs[j].id
+	})
+}
+
+// One step of personalized PageRank, from a matching source to other
+// shortlisted notes that cite it. A source splits its vote, and even a
+// popular follow-up can only break a near tie. Links cannot admit a hit.
+func (m *memIndex) rankFollowups(cs []candidate) {
+	if len(cs) < 2 || len(m.followups) == 0 {
+		return
+	}
+	const shortlist = 20
+	cs = cs[:min(len(cs), shortlist)]
+	var votes [shortlist]float64
+	var sum float64
+	for _, c := range cs {
+		weight := math.Exp((c.score - cs[0].score) / .04)
+		sum += weight
+		var targets [shortlist]int
+		n := 0
+		for _, doc := range m.followups[c.doc] {
+			for i := range cs {
+				if cs[i].doc == doc {
+					targets[n] = i
+					n++
+					break
+				}
+			}
+		}
+		for _, i := range targets[:n] {
+			votes[i] += weight / float64(n)
+		}
+	}
+	changed := false
+	for i := range cs {
+		if votes[i] > 0 {
+			cs[i].score += min(.02, .1*votes[i]/sum)
+			cs[i].linked = true
+			changed = true
+		}
+	}
+	if changed {
+		sortCandidates(cs)
+	}
 }
 
 // byDate is the keyword candidates in date order: the entries with every
 // query term if any has them all, else those with any, newest first or
 // oldest first.
-func (m *memIndex) byDate(matched []uint16, terms int, oldest bool, allowDocs []int32) []int32 {
+func (m *memIndex) byDate(matched []uint16, terms int, oldest bool, allowDocs []int32, limit int) []int32 {
 	var all, some []int32
 	if allowDocs != nil {
 		for _, doc := range allowDocs {
@@ -866,14 +1101,24 @@ func (m *memIndex) byDate(matched []uint16, terms int, oldest bool, allowDocs []
 	if len(all) > 0 {
 		some = all
 	}
+	return m.datedDocs(some, oldest, limit)
+}
+
+func (m *memIndex) datedDocs(some []int32, oldest bool, limit int) []int32 {
 	sort.Slice(some, func(i, j int) bool {
 		a, b := some[i], some[j]
 		if m.ts[a] != m.ts[b] {
-			return (m.ts[a] < m.ts[b]) == oldest
+			if oldest {
+				return m.ts[a] < m.ts[b]
+			}
+			return m.ts[a] > m.ts[b]
 		}
-		return (m.ids[a] < m.ids[b]) == oldest
+		if oldest {
+			return m.ids[a] < m.ids[b]
+		}
+		return m.ids[a] > m.ids[b]
 	})
-	return some[:min(len(some), kwCandidates)]
+	return some[:min(len(some), limit)]
 }
 
 // similarities is each entry's cosine with q.
@@ -967,6 +1212,17 @@ type scored struct {
 
 // topK returns the indexes of the k largest positive values, largest first.
 func topK(vals []float32, k int) []int32 {
+	return topKDocs(vals, nil, k)
+}
+
+// A nil document list selects all scores. A sparse filter supplies only
+// the document offsets whose scores were filled by this search.
+func topKDocs(vals []float32, docs []int32, k int) []int32 {
+	n := len(vals)
+	if docs != nil {
+		n = len(docs)
+	}
+	k = min(k, n)
 	if k <= 0 {
 		return nil
 	}
@@ -975,40 +1231,11 @@ func topK(vals []float32, k int) []int32 {
 	if k > len(stack) {
 		h = make([]scored, 0, k)
 	}
-	for i, v := range vals {
-		if v <= 0 {
-			continue
+	for i := range n {
+		doc := int32(i)
+		if docs != nil {
+			doc = docs[i]
 		}
-		if len(h) < k {
-			h = heapPush(h, scored{int32(i), v})
-		} else if v > h[0].v {
-			h[0] = scored{int32(i), v}
-			siftDown(h, 0)
-		}
-	}
-	out := make([]int32, len(h))
-	for i := len(h) - 1; i >= 0; i-- {
-		out[i] = h[0].i
-		last := h[len(h)-1]
-		h = h[:len(h)-1]
-		if len(h) > 0 {
-			h[0] = last
-			siftDown(h, 0)
-		}
-	}
-	return out
-}
-
-func topKDocs(vals []float32, docs []int32, k int) []int32 {
-	if k <= 0 || len(docs) == 0 {
-		return nil
-	}
-	var stack [32]scored
-	h := stack[:0]
-	if k > len(stack) {
-		h = make([]scored, 0, k)
-	}
-	for _, doc := range docs {
 		v := vals[doc]
 		if v <= 0 {
 			continue
@@ -1031,19 +1258,6 @@ func topKDocs(vals []float32, docs []int32, k int) []int32 {
 		}
 	}
 	return out
-}
-
-func sortPopped(h, dst []scored) []scored {
-	for i := len(h) - 1; i >= 0; i-- {
-		dst[i] = h[0]
-		last := h[len(h)-1]
-		h = h[:len(h)-1]
-		if len(h) > 0 {
-			h[0] = last
-			siftDown(h, 0)
-		}
-	}
-	return dst
 }
 
 func heapPush(h []scored, x scored) []scored {
@@ -1077,88 +1291,4 @@ func siftDown(h []scored, i int) {
 		h[i], h[c] = h[c], h[i]
 		i = c
 	}
-}
-
-// textMatchesTerms reports whether text contains any stemmed term in want,
-// including camelCase/acronym/digit sub-tokens of ASCII identifiers.
-func textMatchesTerms(text string, want map[string]bool) bool {
-	matched := false
-	checkWord := func(w string) {
-		if matched {
-			return
-		}
-		lw := strings.ToLower(w)
-		if want[stem(lw)] {
-			matched = true
-			return
-		}
-		asciiOnly := true
-		for i := 0; i < len(w); i++ {
-			if w[i] >= utf8.RuneSelf {
-				asciiOnly = false
-				break
-			}
-		}
-		if asciiOnly {
-			forEachSubSplit(w, func(seg string) {
-				if len(seg) >= 2 && want[stem(strings.ToLower(seg))] {
-					matched = true
-				}
-			})
-		}
-	}
-	start := -1
-	for i, r := range text {
-		word := unicode.IsLetter(r) || unicode.IsDigit(r)
-		if word && start < 0 {
-			start = i
-		}
-		if !word && start >= 0 {
-			checkWord(text[start:i])
-			if matched {
-				return true
-			}
-			start = -1
-		}
-	}
-	if start >= 0 {
-		checkWord(text[start:])
-	}
-	return matched
-}
-
-// snippet marks the first query term in body, with a few words around it:
-// "…the [token] refresh raced…".
-func snippet(body string, terms []string) string {
-	if len(terms) == 0 {
-		return ""
-	}
-	words := strings.Fields(body)
-	want := make(map[string]bool, len(terms))
-	for _, t := range terms {
-		want[t] = true
-	}
-	for i, w := range words {
-		if !textMatchesTerms(w, want) {
-			continue
-		}
-		from, to := max(0, i-6), min(len(words), i+10)
-		out := make([]string, 0, to-from)
-		for j := from; j < to; j++ {
-			x := words[j]
-			if textMatchesTerms(x, want) && !strings.HasPrefix(x, "[") {
-				x = "[" + x + "]"
-			}
-			out = append(out, x)
-		}
-		s := strings.Join(out, " ")
-		if from > 0 {
-			s = "…" + s
-		}
-		if to < len(words) {
-			s += "…"
-		}
-		return s
-	}
-	return ""
 }

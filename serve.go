@@ -15,7 +15,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -277,8 +276,17 @@ func (sv *server) stop() { sv.quitOnce.Do(func() { close(sv.quit) }) }
 
 func (sv *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	t0 := time.Now()
-	q, project := r.URL.Query().Get("q"), r.URL.Query().Get("project")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	args := r.URL.Query()
+	q, project := args.Get("q"), args.Get("project")
+	question := strings.TrimSpace(args.Get("question"))
+	if args.Has("question") && question == "" {
+		http.Error(w, "give a nonempty question", http.StatusBadRequest)
+		return
+	}
+	if q == "" {
+		q = question
+	}
+	limit, _ := strconv.Atoi(args.Get("limit"))
 	if limit <= 0 {
 		limit = 5
 	}
@@ -291,20 +299,11 @@ func (sv *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	sv.last = time.Now()
 	// exclude: entries to leave out, so the answer's room goes to others.
 	var exclude []string
-	if x := r.URL.Query().Get("exclude"); x != "" {
+	if x := args.Get("exclude"); x != "" {
 		exclude = strings.Split(x, ",")
 	}
-	// kind: only entries of that kind, from the best 20.
-	kind := r.URL.Query().Get("kind")
-	n := limit
-	if kind != "" {
-		n = max(limit, 20)
-	}
-	hits, err := sv.search(project, q, n, exclude...)
-	if kind != "" && err == nil {
-		hits = slices.DeleteFunc(hits, func(h Hit) bool { return h.Entry.Kind != kind })
-		hits = hits[:min(limit, len(hits))]
-	}
+	f := Filter{Kind: args.Get("kind"), Exclude: exclude, Current: args.Get("current") == "true"}
+	result, err := sv.query(query{Project: project, Q: q, Question: question, Limit: limit, Filter: f, Fast: true, MinScore: -1})
 	if errors.Is(err, os.ErrNotExist) {
 		http.Error(w, "no journal for "+project, http.StatusNotFound)
 		return
@@ -314,7 +313,7 @@ func (sv *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var out strings.Builder
-	printHits(&out, hits)
+	printHits(&out, result.Hits)
 	w.Header().Set("X-Jrnl-Micros", strconv.FormatInt(time.Since(t0).Microseconds(), 10))
 	io.WriteString(w, out.String())
 }
@@ -335,16 +334,18 @@ func (sv *server) embedQuery(q string) ([]float32, error) {
 
 // search runs one fast search of project. The caller holds sv.mu.
 func (sv *server) search(project, q string, limit int, exclude ...string) ([]Hit, error) {
-	p, err := sv.project(project)
+	result, err := sv.query(query{Project: project, Q: q, Limit: limit, Filter: Filter{Exclude: exclude}, Fast: true, MinScore: -1})
+	return result.Hits, err
+}
+
+// Both socket endpoints share the same index, embedding cache and
+// evidence checks. The caller holds sv.mu.
+func (sv *server) query(req query) (queryResult, error) {
+	p, err := sv.project(req.Project)
 	if err != nil {
-		return nil, err
+		return queryResult{}, err
 	}
-	var qvec []float32
-	if v, err := sv.embedQuery(q); err == nil {
-		qvec = v
-	}
-	cands := slices.DeleteFunc(p.idx.rank(q, qvec, nil, ""), func(c candidate) bool { return slices.Contains(exclude, c.id) })
-	return p.s.hits(gateCut(cands, qvec != nil, localGate, limit), q)
+	return rankedQuery(p.s, p.idx, req, sv.embedQuery)
 }
 
 // unload closes the journals last searched before cutoff, skipping any whose
@@ -393,12 +394,6 @@ func (sv *server) project(name string) (*served, error) {
 			}
 			if ok {
 				if err := p.idx.addSince(p.s); err != nil {
-					return nil, err
-				}
-				if err := p.idx.loadVecs(p.s); err != nil {
-					return nil, err
-				}
-				if err := p.idx.syncSuperseded(p.s); err != nil {
 					return nil, err
 				}
 			}
@@ -564,6 +559,10 @@ func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "give project and q", http.StatusBadRequest)
 		return
 	}
+	if req.Limit < 0 {
+		http.Error(w, "limit cannot be negative", http.StatusBadRequest)
+		return
+	}
 	if req.Version != version {
 		http.Error(w, "this server is "+version, http.StatusConflict)
 		return
@@ -574,12 +573,7 @@ func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	sv.mu.Lock()
 	sv.last = time.Now()
-	p, err := sv.project(req.Project)
-	var hits []Hit
-	var warns []string
-	if err == nil {
-		hits, warns, err = rankHits(p.s, p.idx, req, sv.embedQuery)
-	}
+	result, err := sv.query(req)
 	sv.mu.Unlock()
 	if errors.Is(err, os.ErrNotExist) {
 		http.Error(w, "no journal for "+req.Project, http.StatusNotFound)
@@ -595,8 +589,7 @@ func (sv *server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	hits = finishHits(req, hits)
-	json.NewEncoder(w).Encode(queryResult{Hits: hits, Warn: warns})
+	json.NewEncoder(w).Encode(result)
 }
 
 // serverQuery asks a running jrnl serve to run a search; ok is false when
@@ -616,7 +609,9 @@ func serverQuery(req query) (res queryResult, ok bool, err error) {
 		msg, _ := io.ReadAll(r.Body)
 		return res, false, errors.New(strings.TrimSpace(string(msg)))
 	}
-	if r.StatusCode != http.StatusOK || json.NewDecoder(r.Body).Decode(&res) != nil {
+	// A resident development build may predate question checks even
+	// when both binaries report the same version.
+	if r.StatusCode != http.StatusOK || json.NewDecoder(r.Body).Decode(&res) != nil || req.Question != "" && res.Assessment == nil {
 		// An older server (often the one before an upgrade, which hooks
 		// keep alive) is replaced for the next command.
 		if r.StatusCode == http.StatusConflict {

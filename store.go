@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -104,8 +105,9 @@ var schema = []string{
 const schemaVersion = 7
 
 type Store struct {
-	db  *sql.DB
-	dir string
+	db          *sql.DB
+	dir         string
+	restoreLock *os.File
 }
 
 func journalHome() string {
@@ -116,23 +118,51 @@ func journalHome() string {
 	return filepath.Join(h, ".journal")
 }
 
+// Keep the shared lock until SQLite closes. Restore replaces the file, so
+// even a connection opened before the safety backup must not outlive the swap.
+func lockJournal(dir string, mode int) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(dir, ".restore.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), mode); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// openLive also covers portfolio reads and backups that must skip migrations.
+func openLive(dir, params string) (*Store, error) {
+	lock, err := lockJournal(dir, syscall.LOCK_SH)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "journal.db")+params)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return &Store{db: db, dir: dir, restoreLock: lock}, nil
+}
+
 func Open(project string) (*Store, error) {
 	dir := filepath.Join(journalHome(), project)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "journal.db")+dsnParams)
+	s, err := openLive(dir, dsnParams)
 	if err != nil {
 		return nil, err
 	}
 	ok := false
 	defer func() {
 		if !ok {
-			db.Close()
+			s.Close()
 		}
 	}()
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db, dir: dir}
+	db := s.db
 	// Reads skip the write lock once the schema is in place. While another
 	// process is creating the database, this read can fail with SQLITE_BUSY
 	// without waiting (1 in 500 in the parallel test); the locked path below
@@ -297,147 +327,50 @@ func escapeLike(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
 }
 
-func (s *Store) Close() error { return s.db.Close() }
-
-// Delete removes an entry and everything that hangs off it.
-func (s *Store) Delete(id string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, q := range []string{
-		`DELETE FROM vectors WHERE entry_id = ?`,
-		`DELETE FROM tags WHERE entry_id = ?`,
-		`DELETE FROM links WHERE src = ? OR dst = ?`,
-		`DELETE FROM files WHERE entry_id = ?`,
-		`UPDATE entries SET closed_by = '' WHERE closed_by = ?`,
-		`DELETE FROM entries WHERE id = ?`,
-	} {
-		args := []any{id}
-		if strings.Count(q, "?") == 2 {
-			args = append(args, id)
-		}
-		if _, err := tx.Exec(q, args...); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// Remove deletes entries for good (jrnl rm), then rewrites the database and
-// truncates the write-ahead log so the removed text is gone from disk and not
-// only unlisted.
-func (s *Store) Remove(ids []string) error {
-	for _, id := range ids {
-		if err := s.Delete(id); err != nil {
-			return err
-		}
-	}
-	if _, err := s.db.Exec(`VACUUM`); err != nil {
-		return fmt.Errorf("removed, but the database was not rewritten (VACUUM): %w", err)
-	}
-	// A checkpoint that another process's read holds up says so in its
-	// answer, not as an error; the old pages would then stay in the log.
-	var busy, logged, done int
-	for range 50 {
-		if err := s.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logged, &done); err != nil {
-			return fmt.Errorf("removed, but the write-ahead log was not emptied: %w", err)
-		}
-		if busy == 0 {
-			return nil
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	return errors.New("removed, but another process kept the write-ahead log busy for 5 s, so the text may still be in journal.db-wal; run `jrnl rm` on it again")
-}
-
-// SetStatus opens, closes or reopens entries. closedBy is the entry holding
-// the closing note, if any.
-func (s *Store) SetStatus(ids []string, status, closedBy string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	closedAt := ""
-	if status == "closed" {
-		closedAt = utc(now())
-	}
-	for _, id := range ids {
-		if _, err := tx.Exec(`UPDATE entries SET status = ?, closed_at = ?, closed_by = ? WHERE id = ?`,
-			status, closedAt, closedBy, id); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// Link sets the link from src to dst, replacing its type if it has one.
-func (s *Store) Link(src, dst, typ string) error {
-	if src == dst {
-		return fmt.Errorf("an entry cannot link to itself")
-	}
-	_, err := s.db.Exec(`INSERT INTO links (src, dst, type) VALUES (?,?,?)
-		ON CONFLICT (src, dst) DO UPDATE SET type = excluded.type`, src, dst, typ)
-	return err
-}
-
-// Unlink removes the link between a and b, in either direction. It says
-// whether there was one.
-func (s *Store) Unlink(a, b string) (bool, error) {
-	r, err := s.db.Exec(`DELETE FROM links WHERE (src = ? AND dst = ?) OR (src = ? AND dst = ?)`, a, b, b, a)
-	if err != nil {
-		return false, err
-	}
-	n, err := r.RowsAffected()
-	return n > 0, err
+func (s *Store) Close() error {
+	return errors.Join(s.db.Close(), s.restoreLock.Close())
 }
 
 type Entry struct {
-	ID, TS, Project, Session, Author, Kind, Branch, Commit, Title, Body string
-	Status, ClosedAt, ClosedBy                                          string
-	Tags, Links, LinkedFrom, Files                                      []string
-	// Supersedes: the entries this one replaces; SupersededBy: those that
-	// replace it. Links and LinkedFrom hold the other types.
-	Supersedes, SupersededBy []string
-	Closes                   []string // written only: a close note's entries
+	ID           string   `json:"id"`
+	TS           string   `json:"time"`
+	Project      string   `json:"project"`
+	Session      string   `json:"session,omitempty"`
+	Author       string   `json:"author"`
+	Kind         string   `json:"kind"`
+	Branch       string   `json:"branch,omitempty"`
+	Commit       string   `json:"commit,omitempty"`
+	Title        string   `json:"title"`
+	Body         string   `json:"body"`
+	Status       string   `json:"status,omitempty"`
+	ClosedAt     string   `json:"closed_at,omitempty"`
+	ClosedBy     string   `json:"closed_by,omitempty"`
+	Tags         []string `json:"tags,omitempty"`
+	Links        []string `json:"links,omitempty"`
+	LinkedFrom   []string `json:"linked_from,omitempty"`
+	Files        []string `json:"files,omitempty"`
+	Supersedes   []string `json:"supersedes,omitempty"`
+	SupersededBy []string `json:"superseded_by,omitempty"`
+	Closes       []string `json:"closes,omitempty"`
 }
 
-func (s *Store) Insert(e Entry) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.Exec(`INSERT INTO entries (id, ts, project, session, author, kind, branch, commit_sha, title, body, status)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-		e.ID, e.TS, e.Project, e.Session, e.Author, e.Kind, e.Branch, e.Commit, e.Title, e.Body, e.Status); err != nil {
-		return err
-	}
-	for _, t := range e.Tags {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO tags VALUES (?,?)`, e.ID, t); err != nil {
-			return err
-		}
-	}
-	for typ, ids := range map[string][]string{"relates": e.Links, "supersedes": e.Supersedes, "closes": e.Closes} {
-		for _, l := range ids {
-			if _, err := tx.Exec(`INSERT OR IGNORE INTO links (src, dst, type) VALUES (?,?,?)`, e.ID, l, typ); err != nil {
-				return err
-			}
-		}
-	}
-	for _, f := range e.Files {
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO files VALUES (?,?)`, e.ID, f); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+// Both a live connection and an active write transaction support reads.
+type rowQuerier interface {
+	Query(string, ...any) (*sql.Rows, error)
 }
+
+var errNoEntry = errors.New("no entry")
 
 // Resolve accepts a full ID or a unique prefix.
 func (s *Store) Resolve(prefix string) (string, error) {
-	rows, err := s.db.Query(`SELECT id FROM entries WHERE id LIKE ? || '%' ESCAPE '\' LIMIT 2`, escapeLike(strings.ToUpper(prefix)))
+	return resolveID(s.db, prefix)
+}
+
+func resolveID(q rowQuerier, prefix string) (string, error) {
+	if strings.TrimSpace(prefix) == "" {
+		return "", errors.New("entry ID cannot be empty")
+	}
+	rows, err := q.Query(`SELECT id FROM entries WHERE id LIKE ? || '%' ESCAPE '\' LIMIT 2`, escapeLike(strings.ToUpper(prefix)))
 	if err != nil {
 		return "", err
 	}
@@ -447,7 +380,7 @@ func (s *Store) Resolve(prefix string) (string, error) {
 	}
 	switch len(ids) {
 	case 0:
-		return "", fmt.Errorf("no entry %q", prefix)
+		return "", fmt.Errorf("%w %q", errNoEntry, prefix)
 	case 1:
 		return ids[0], nil
 	}
@@ -591,6 +524,9 @@ func (s *Store) loadLinksOut(ids []string, byID map[string]*Entry) error {
 				e.Supersedes = append(e.Supersedes, dst)
 			} else {
 				e.Links = append(e.Links, dst)
+				if typ == "closes" {
+					e.Closes = append(e.Closes, dst)
+				}
 			}
 		}
 	}
@@ -640,6 +576,11 @@ func (s *Store) strings(q string, args ...any) ([]string, error) {
 }
 
 type Filter struct {
+	Changed                             map[string]bool // nil for all paths, empty for a clean checkout
+	Branch                              string
+	Exclude                             []string
+	literal                             string
+	Current                             bool
 	Kind, Session, Author, File, Status string
 	Since, Until, On                    string // see parseWhen
 	Tags                                []string
@@ -651,6 +592,26 @@ func (f Filter) where() (string, []any, error) {
 	var cl []string
 	var args []any
 	add := func(c string, a ...any) { cl, args = append(cl, c), append(args, a...) }
+	if f.Branch != "" {
+		add("e.branch = ?", f.Branch)
+	}
+	if len(f.Exclude) > 0 {
+		add("e.id NOT IN ("+inMarks(len(f.Exclude))+")", anyStrings(f.Exclude)...)
+	}
+	if f.literal != "" {
+		add(`(instr(e.title,?)>0 OR instr(e.body,?)>0 OR
+			EXISTS(SELECT 1 FROM files fl WHERE fl.entry_id=e.id AND instr(fl.path,?)>0) OR
+			EXISTS(SELECT 1 FROM tags t WHERE t.entry_id=e.id AND instr(t.tag,?)>0))`, f.literal, f.literal, f.literal, f.literal)
+	}
+	if f.Current {
+		add("NOT EXISTS (SELECT 1 FROM links l WHERE l.dst=e.id AND l.type='supersedes')")
+		// Closing notes survive a reopen for history. Only a note that
+		// still resolves a current task should be shown as current.
+		add(`(NOT EXISTS (SELECT 1 FROM links l WHERE l.src=e.id AND l.type='closes')
+			OR EXISTS (SELECT 1 FROM links l JOIN entries t ON l.dst=t.id
+				WHERE l.src=e.id AND l.type='closes' AND t.closed_by=e.id
+				AND NOT EXISTS (SELECT 1 FROM links r WHERE r.dst=t.id AND r.type='supersedes')))`)
+	}
 	if f.Kind != "" {
 		add("e.kind = ?", f.Kind)
 	}
@@ -667,9 +628,20 @@ func (f Filter) where() (string, []any, error) {
 	default:
 		return "", nil, fmt.Errorf("--status is open or closed, not %q", f.Status)
 	}
+	if f.Changed != nil {
+		// One SQL parameter even for a worktree with thousands of files.
+		paths, err := json.Marshal(f.Changed)
+		if err != nil {
+			return "", nil, err
+		}
+		add(`EXISTS (SELECT 1 FROM files fl WHERE fl.entry_id=e.id AND
+			(CASE WHEN substr(fl.path,1,2)='./' THEN substr(fl.path,3) ELSE fl.path END)
+			IN (SELECT key FROM json_each(?)))`, string(paths))
+	}
 	if f.File != "" {
 		// A bare file name matches it in any directory.
-		add("EXISTS (SELECT 1 FROM files fl WHERE fl.entry_id = e.id AND (fl.path = ? OR fl.path LIKE '%/' || ? ESCAPE '\\'))", f.File, escapeLike(f.File))
+		path := fileReference(f.File)
+		add("EXISTS (SELECT 1 FROM files fl WHERE fl.entry_id = e.id AND (fl.path = ? OR fl.path LIKE '%/' || ? ESCAPE '\\'))", path, escapeLike(path))
 	}
 	ref := now()
 	if f.Since != "" {
@@ -767,7 +739,7 @@ func (f *Filter) pinDates() error {
 func (s *Store) LastSession(skip string) (string, error) {
 	var id string
 	err := s.db.QueryRow(`SELECT session FROM entries WHERE session != '' AND session != ?
-		GROUP BY session ORDER BY max(ts) DESC LIMIT 1`, skip).Scan(&id)
+		ORDER BY ts DESC, id DESC LIMIT 1`, skip).Scan(&id)
 	if err == sql.ErrNoRows {
 		return "", errNoSession
 	}
@@ -777,8 +749,11 @@ func (s *Store) LastSession(skip string) (string, error) {
 var errNoSession = errors.New("no earlier session in this journal")
 
 type SessionInfo struct {
-	ID, First, Last, LastTitle string
-	Entries                    int
+	ID        string `json:"id"`
+	First     string `json:"first"`
+	Last      string `json:"last"`
+	LastTitle string `json:"last_title"`
+	Entries   int    `json:"entries"`
 }
 
 func (s *Store) Sessions(f Filter, limit int) ([]SessionInfo, error) {
@@ -786,10 +761,13 @@ func (s *Store) Sessions(f Filter, limit int) ([]SessionInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.Query(`SELECT e.session, min(e.ts), max(e.ts), count(*),
-			(SELECT title FROM entries x WHERE x.session = e.session ORDER BY x.ts DESC LIMIT 1)
-		FROM entries e WHERE e.session != '' AND `+w+`
-		GROUP BY e.session ORDER BY max(e.ts) DESC LIMIT ?`, append(args, limit)...)
+	rows, err := s.db.Query(`WITH matched AS (
+			SELECT e.id, e.session, e.ts, e.title,
+				row_number() OVER (PARTITION BY e.session ORDER BY e.ts DESC, e.id DESC) AS position
+			FROM entries e WHERE e.session != '' AND `+w+`
+		)
+		SELECT session, min(ts), max(ts), count(*), max(CASE WHEN position = 1 THEN title END)
+		FROM matched GROUP BY session ORDER BY max(ts) DESC, max(CASE WHEN position = 1 THEN id END) DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -806,13 +784,13 @@ func (s *Store) Sessions(f Filter, limit int) ([]SessionInfo, error) {
 }
 
 type Count struct {
-	Key string
-	N   int
+	Key string `json:"key"`
+	N   int    `json:"count"`
 }
 
-// TagCounts lists every tag in the journal, most used first.
-func (s *Store) TagCounts() ([]Count, error) {
-	rows, err := s.db.Query(`SELECT tag, count(*) FROM tags GROUP BY 1 ORDER BY 2 DESC, 1 ASC`)
+// tagCounts lists every tag in the journal, most used first.
+func tagCounts(q rowQuerier) ([]Count, error) {
+	rows, err := q.Query(`SELECT tag, count(*) FROM tags GROUP BY 1 ORDER BY 2 DESC, 1 ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -839,20 +817,20 @@ func (s *Store) Stats(f Filter) (total int, first, last string, by map[string][]
 		return
 	}
 	first, last = fp.String, lp.String
-	by = map[string][]Count{}
-	tagQ := `SELECT t.tag, count(*) FROM entries e JOIN tags t ON t.entry_id = e.id WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`
+	by = map[string][]Count{"tag": {}, "kind": {}, "author": {}}
+	tagQ := `SELECT t.tag, count(*) FROM entries e JOIN tags t ON t.entry_id = e.id WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC, 1`
 	tagArgs := args
 	if w == "1=1" {
 		// Cover directly from tags_tag without joining 20k+ entries.
-		tagQ, tagArgs = `SELECT tag, count(*) FROM tags GROUP BY 1 ORDER BY 2 DESC`, nil
+		tagQ, tagArgs = `SELECT tag, count(*) FROM tags GROUP BY 1 ORDER BY 2 DESC, 1`, nil
 	}
 	for _, spec := range []struct {
 		name, q string
 		args    []any
 	}{
-		{"kind", `SELECT e.kind, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`, args},
+		{"kind", `SELECT e.kind, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC, 1`, args},
 		{"tag", tagQ, tagArgs},
-		{"author", `SELECT e.author, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC`, args},
+		{"author", `SELECT e.author, count(*) FROM entries e WHERE ` + w + ` GROUP BY 1 ORDER BY 2 DESC, 1`, args},
 	} {
 		rows, qerr := s.db.Query(spec.q, spec.args...)
 		if qerr != nil {
@@ -1004,15 +982,37 @@ func backupConn(db *sql.DB, dir, prefix string) (string, error) {
 		return "", err
 	}
 	ts := time.Now().UTC().Format("20060102T150405Z")
-	dst := filepath.Join(bdir, prefix+"-"+ts+".db")
-	for n := 1; ; n++ {
-		if _, err := os.Stat(dst); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		dst = filepath.Join(bdir, fmt.Sprintf("%s-%s-%d.db", prefix, ts, n))
+	tmp, err := snapshot(db, bdir, prefix+"-"+ts+"-*")
+	if err != nil {
+		return "", err
 	}
-	_, err := db.Exec(`VACUUM INTO ?`, dst)
-	return dst, err
+	// ListBackups only discovers .db files. Publish the finished copy
+	// in one rename so readers never choose an in-progress snapshot.
+	dst := tmp + ".db"
+	if err := os.Rename(tmp, dst); err != nil {
+		os.Remove(tmp)
+		return "", err
+	}
+	return dst, nil
+}
+
+// VACUUM INTO accepts an empty file. Reserve it atomically so simultaneous
+// backups cannot select the same name, even in the same clock tick.
+func snapshot(db *sql.DB, dir, pattern string) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	if _, err := db.Exec(`VACUUM INTO ?`, path); err != nil {
+		os.Remove(path)
+		return "", err
+	}
+	return path, nil
 }
 
 // BackupAll backs up every journal database under journalHome without invoking
@@ -1037,13 +1037,13 @@ func BackupAll() ([]string, error) {
 		if _, err := os.Stat(dbPath); err != nil {
 			continue
 		}
-		db, err := sql.Open("sqlite", "file:"+dbPath+"?_pragma=busy_timeout(15000)")
+		s, err := openLive(dir, "?_pragma=busy_timeout(15000)")
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", ent.Name(), err))
 			continue
 		}
-		dst, berr := backupConn(db, dir, "journal")
-		cerr := db.Close()
+		dst, berr := s.Backup()
+		cerr := s.Close()
 		if berr != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", ent.Name(), berr))
 			continue
@@ -1085,9 +1085,41 @@ func validateBackupDB(dbPath string) (int, error) {
 	if ver <= 0 {
 		return 0, fmt.Errorf("invalid schema version %d", ver)
 	}
-	var hasEntries int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='entries'`).Scan(&hasEntries); err != nil || hasEntries != 1 {
-		return 0, errors.New("missing entries table")
+	if ver > schemaVersion {
+		return ver, nil // preserve the version so restore can explain the mismatch
+	}
+	// A healthy SQLite file is not necessarily a usable journal. Check
+	// the fields needed by the reader or by the relevant migration.
+	checks := []string{
+		`SELECT id,ts,project,session,author,kind,branch,commit_sha,title,body FROM entries LIMIT 0`,
+		`SELECT entry_id,tag FROM tags LIMIT 0`,
+		`SELECT entry_id,path FROM files LIMIT 0`,
+		`SELECT src,dst FROM links LIMIT 0`,
+	}
+	switch {
+	case ver < 6:
+		checks = append(checks, `SELECT entry_id,modality,vec FROM chunks LIMIT 0`)
+	case ver == 6:
+		checks = append(checks, `SELECT id,entry_id,modality FROM chunks LIMIT 0`, `SELECT chunk_id,embedder,vec FROM vectors LIMIT 0`)
+	default:
+		checks = append(checks, `SELECT status,closed_at,closed_by FROM entries LIMIT 0`,
+			`SELECT type FROM links LIMIT 0`, `SELECT entry_id,embedder,vec FROM vectors LIMIT 0`)
+		var counters int
+		if err := db.QueryRow(`SELECT count(*) FROM meta WHERE k IN ('deleted_gen','links_gen') AND v IS NOT NULL`).Scan(&counters); err != nil || counters != 2 {
+			return 0, errors.New("missing journal search metadata")
+		}
+	}
+	for _, q := range checks {
+		if _, err := db.Exec(q); err != nil {
+			return 0, fmt.Errorf("invalid journal schema: %w", err)
+		}
+	}
+	var orphan bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)`).Scan(&orphan); err != nil {
+		return 0, fmt.Errorf("checking journal references: %w", err)
+	}
+	if orphan {
+		return 0, errors.New("backup contains orphaned records")
 	}
 	return ver, nil
 }
@@ -1164,23 +1196,26 @@ func Restore(project, backupPath string) (safetyBackup string, schemaVer int, er
 		return "", 0, fmt.Errorf("invalid backup %s: %w", backupPath, err)
 	}
 
+	if schemaVer > schemaVersion {
+		return "", 0, fmt.Errorf("backup requires a newer jrnl (schema %d, this jrnl knows %d)", schemaVer, schemaVersion)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", 0, err
 	}
-	lockFile, err := os.OpenFile(filepath.Join(dir, ".upgrade.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	sock := socketPath()
+	if _, _, ok := runningServer(sock); ok {
+		if err := quitServer(sock, filepath.Join(filepath.Dir(sock), "jrnl.lock")); err != nil {
+			return "", 0, err
+		}
+	}
+	lock, err := lockJournal(dir, syscall.LOCK_EX|syscall.LOCK_NB)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return "", 0, fmt.Errorf("journal %s is in use, retry restore when other commands finish", project)
+	}
 	if err != nil {
 		return "", 0, err
 	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return "", 0, err
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
-
-	sock := socketPath()
-	if _, _, ok := runningServer(sock); ok {
-		_ = quitServer(sock, filepath.Join(filepath.Dir(sock), "jrnl.lock"))
-	}
+	defer lock.Close()
 
 	livePath := filepath.Join(dir, "journal.db")
 	if _, statErr := os.Stat(livePath); statErr == nil {
@@ -1189,53 +1224,62 @@ func Restore(project, backupPath string) (safetyBackup string, schemaVer int, er
 			return "", 0, fmt.Errorf("open live db for safety backup: %w", err)
 		}
 		safetyBackup, err = backupConn(curDB, dir, "pre-restore")
-		_ = curDB.Close()
+		err = errors.Join(err, curDB.Close())
 		if err != nil {
 			return "", 0, fmt.Errorf("safety backup failed, restore aborted: %w", err)
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", 0, statErr
 	}
 
-	staged := filepath.Join(dir, fmt.Sprintf(".journal-restore-%d.db", time.Now().UnixNano()))
-	srcDB, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro&_pragma=busy_timeout(15000)")
-	if err != nil {
+	if err := installSnapshot(backupPath, livePath, schemaVer); err != nil {
 		return safetyBackup, 0, err
 	}
-	_, vacErr := srcDB.Exec(`VACUUM INTO ?`, staged)
-	_ = srcDB.Close()
-	if vacErr != nil {
-		os.Remove(staged)
-		return safetyBackup, 0, fmt.Errorf("stage restore db: %w", vacErr)
-	}
-
-	for _, suffix := range []string{"-wal", "-shm"} {
-		_ = os.Remove(livePath + suffix)
-	}
-	rollbackLive := func() {
-		if safetyBackup == "" {
-			return
-		}
-		for _, suffix := range []string{"-wal", "-shm"} {
-			_ = os.Remove(livePath + suffix)
-		}
-		rbDB, rerr := sql.Open("sqlite", "file:"+safetyBackup+"?mode=ro&_pragma=busy_timeout(5000)")
-		if rerr != nil {
-			return
-		}
-		_, _ = rbDB.Exec(`VACUUM INTO ?`, livePath)
-		_ = rbDB.Close()
-	}
-
-	if err := os.Rename(staged, livePath); err != nil {
-		os.Remove(staged)
-		rollbackLive()
-		return safetyBackup, 0, fmt.Errorf("swap live db: %w", err)
-	}
 	if _, err := validateBackupDB(livePath); err != nil {
-		_ = os.Remove(livePath)
-		rollbackLive()
+		if safetyBackup == "" {
+			return "", 0, fmt.Errorf("post-restore verification failed: %w", err)
+		}
+		if rbErr := installSnapshot(safetyBackup, livePath, 0); rbErr != nil {
+			return safetyBackup, 0, fmt.Errorf("post-restore verification failed: %w; rollback from %s failed: %w", err, safetyBackup, rbErr)
+		}
 		return safetyBackup, 0, fmt.Errorf("post-restore verification failed (rolled back): %w", err)
 	}
 	return safetyBackup, schemaVer, nil
+}
+
+// Verify the exact file that will become live. The live database remains
+// intact on every failure up to and including the atomic rename.
+func installSnapshot(source, live string, expected int) error {
+	db, err := sql.Open("sqlite", "file:"+source+"?mode=ro&_pragma=busy_timeout(15000)")
+	if err != nil {
+		return err
+	}
+	staged, err := snapshot(db, filepath.Dir(live), ".journal-restore-*")
+	db.Close()
+	if err != nil {
+		return fmt.Errorf("stage restore db: %w", err)
+	}
+	defer os.Remove(staged)
+	ver, err := validateBackupDB(staged)
+	if err != nil {
+		return fmt.Errorf("invalid staged journal: %w", err)
+	}
+	if ver > schemaVersion || expected != 0 && ver != expected {
+		return fmt.Errorf("unexpected schema %d in staged journal", ver)
+	}
+	// Closing the last live connection checkpoints and removes SQLite's
+	// sidecars. A remaining WAL may belong to an older, unlocked client.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		if _, err := os.Stat(live + suffix); err == nil {
+			return fmt.Errorf("journal is in use: %s still exists", live+suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if err := os.Rename(staged, live); err != nil {
+		return fmt.Errorf("swap live db: %w", err)
+	}
+	return nil
 }
 
 func encodeVec(v []float32) any {

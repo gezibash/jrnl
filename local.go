@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -24,8 +26,8 @@ import (
 )
 
 // Text is embedded in this process by BAAI/bge-small-en-v1.5, run in pure Go
-// (hugot's GoMLX backend): no server, no key, no network after the model's
-// one download (128 MB, into the user cache).
+// (hugot's GoMLX backend). The offline build includes the weights.
+// The standard build can fetch them once into the user cache.
 //
 // On a real journal's 27 reworded questions and 18 unrelated ones
 // (2026-11-22, vectors alone, mean pooling): right entry first for 23, in
@@ -57,13 +59,30 @@ const (
 // them and `jrnl reindex` redoes the old ones.
 var localID = localModel + "@local:" + localRev[:7] + ":cls"
 
-// The files the model needs, where they are in its repository, and their
-// SHA-256, checked after download (a proxy or portal can answer 200 with a
-// page of its own).
-var localFiles = [][3]string{
-	{"model.onnx", "onnx/model.onnx", "828e1496d7fabb79cfa4dcd84fa38625c0d3d21da474a00f08db0f559940cf35"},
-	{"tokenizer.json", "tokenizer.json", "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66"},
-}
+//go:embed MODEL-LICENSE
+var modelLicense string
+
+// Both the offline build and the downloader verify these pins.
+//
+//go:embed model.sha256
+var modelHashes string
+
+var localFiles = func() [][3]string {
+	var files [][3]string
+	for _, line := range strings.Split(strings.TrimSpace(modelHashes), "\n") {
+		hash, name, _ := strings.Cut(line, "  ")
+		remote := name
+		if name == "model.onnx" {
+			remote = "onnx/" + name
+		}
+		files = append(files, [3]string{name, remote, hash})
+	}
+	return files
+}()
+
+// Only the offline executable supplies a model. It never consults a
+// download URL or an external model directory at runtime.
+var bundledModel fs.FS
 
 func formatDoc(title, text string) string {
 	t := title + "\n\n" + text
@@ -82,6 +101,9 @@ func formatQuery(q string) string {
 }
 
 func localDir() string {
+	if bundledModel != nil {
+		return filepath.Join(journalHome(), ".run", localModel+"-"+localRev[:7])
+	}
 	if d := os.Getenv("JRNL_MODEL_DIR"); d != "" {
 		return d
 	}
@@ -107,6 +129,9 @@ var errNoModel = errors.New("the embedding model is not downloaded yet (`jrnl re
 
 // localDownloaded reports whether every model file is in place.
 func localDownloaded() bool {
+	if bundledModel != nil {
+		return true
+	}
 	for _, f := range localFiles {
 		if _, err := os.Stat(filepath.Join(localDir(), f[0])); err != nil {
 			return false
@@ -134,8 +159,8 @@ func (l *localEmbedder) load(download bool) (*pipelines.FeatureExtractionPipelin
 	if l.p != nil || l.err != nil {
 		return l.p, l.err
 	}
-	if !localDownloaded() {
-		if !download {
+	if bundledModel != nil || !localDownloaded() {
+		if bundledModel == nil && !download {
 			return nil, errNoModel
 		}
 		if err := fetchModel(localDir()); err != nil {
@@ -204,6 +229,10 @@ func embedPending(s *Store, entryID string, serving, download, quiet bool) (embe
 	if err != nil {
 		return 0, 0, nil, err
 	}
+	return embedEntries(s, ps, serving, download, quiet)
+}
+
+func embedEntries(s *Store, ps []pendingEntry, serving, download, quiet bool) (embedded, waiting int, lastErr, err error) {
 	for start := 0; start < len(ps); start += 16 {
 		batch := ps[start:min(start+16, len(ps))]
 		texts := make([]string, len(batch))
@@ -244,8 +273,8 @@ func (l *localEmbedder) reset() {
 	l.s, l.p, l.err = nil, nil, nil
 }
 
-// fetchModel downloads the model files into dir. A lock keeps two processes
-// from downloading at once; the second waits and finds the files there.
+// fetchModel provisions files from the binary or the pinned download.
+// A lock keeps two first launches from copying the same weights.
 // Each file is written under a temporary name and renamed when complete.
 func fetchModel(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -260,33 +289,39 @@ func fetchModel(dir string) error {
 		return err
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	if localDownloaded() {
-		return nil
+	if bundledModel == nil {
+		if localDownloaded() {
+			return nil
+		}
+		fmt.Fprintf(os.Stderr, "jrnl: downloading the embedding model %s (%s, once)\n", localRepo, localSize)
 	}
-	fmt.Fprintf(os.Stderr, "jrnl: downloading the embedding model %s (%s, once)\n", localRepo, localSize)
-	hc := &http.Client{Timeout: 15 * time.Minute}
 	for _, f := range localFiles {
 		dst := filepath.Join(dir, f[0])
-		if _, err := os.Stat(dst); err == nil {
+		if bundledModel != nil {
+			// The cache can be repaired even without connectivity.
+			if file, err := os.Open(dst); err == nil {
+				h := sha256.New()
+				_, err = io.Copy(h, file)
+				file.Close()
+				if err == nil && hex.EncodeToString(h.Sum(nil)) == f[2] {
+					continue
+				}
+			}
+		} else if _, err := os.Stat(dst); err == nil {
 			continue
 		}
-		url := fmt.Sprintf("%s/%s/resolve/%s/%s", modelsURL(), localRepo, localRev, f[1])
-		r, err := hc.Get(url)
+		src, err := openModelFile(f[0], f[1])
 		if err != nil {
-			return fmt.Errorf("download %s: %w", f[1], err)
-		}
-		if r.StatusCode != http.StatusOK {
-			r.Body.Close()
-			return fmt.Errorf("download %s: HTTP %d", url, r.StatusCode)
+			return err
 		}
 		tmp, err := os.CreateTemp(dir, f[0]+".part-*")
 		if err != nil {
-			r.Body.Close()
+			src.Close()
 			return err
 		}
 		h := sha256.New()
-		_, err = io.Copy(io.MultiWriter(tmp, h), r.Body)
-		r.Body.Close()
+		_, err = io.Copy(io.MultiWriter(tmp, h), src)
+		src.Close()
 		if cerr := tmp.Close(); err == nil {
 			err = cerr
 		}
@@ -298,10 +333,27 @@ func fetchModel(dir string) error {
 		}
 		if err != nil {
 			os.Remove(tmp.Name())
-			return fmt.Errorf("download %s: %w", f[1], err)
+			return fmt.Errorf("install %s: %w", f[0], err)
 		}
 	}
 	return nil
+}
+
+func openModelFile(name, remote string) (io.ReadCloser, error) {
+	if bundledModel != nil {
+		return bundledModel.Open(name)
+	}
+	url := fmt.Sprintf("%s/%s/resolve/%s/%s", modelsURL(), localRepo, localRev, remote)
+	hc := &http.Client{Timeout: 15 * time.Minute}
+	r, err := hc.Get(url)
+	if err != nil {
+		return nil, fmt.Errorf("download %s: %w", remote, err)
+	}
+	if r.StatusCode != http.StatusOK {
+		r.Body.Close()
+		return nil, fmt.Errorf("download %s: HTTP %d", url, r.StatusCode)
+	}
+	return r.Body, nil
 }
 
 // fitTokens cuts each text to the model's window. The tokenizer gives no
