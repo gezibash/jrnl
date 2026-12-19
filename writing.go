@@ -143,7 +143,7 @@ func (c *cli) cmdAdd(args []string) error {
 		}
 		defer s.Close()
 	}
-	results, err := s.addAll(drafts, *batch)
+	results, err := s.addAll(drafts, *batch, false)
 	if err != nil {
 		return err
 	}

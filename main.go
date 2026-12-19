@@ -40,6 +40,10 @@ const usageStart = `jrnl — a local journal for this project
       --key K                  retry a write safely, using a unique event key per project
       --batch                  save a JSON array from stdin atomically (see jrnl help add)
       --author A --session ID  override the detected agent and session
+  jrnl import PROVIDER         preview project memories from this checkout
+      PROVIDER                 claude | codex | qwen | gemini | cline
+      --apply                  save new notes atomically (default preview)
+      --json                   show proposed text, paths, dates and existing IDs
   jrnl close ID… [--note TEXT] mark entries closed; the note (<=1,500 chars) is saved as a linked entry
   jrnl link FROM TO            link two entries (FROM relates to TO), or change or remove the link
       --supersedes             FROM replaces TO: TO is shown as superseded
@@ -119,7 +123,7 @@ func main() {
 	}
 	var c cli
 	cmds := map[string]func([]string) error{
-		"context": c.cmdContext, "add": c.cmdAdd, "show": c.cmdShow, "read": c.cmdShow, "open": c.cmdShow, "list": c.cmdList, "ls": c.cmdList, "search": c.cmdSearch,
+		"context": c.cmdContext, "add": c.cmdAdd, "import": c.cmdImport, "show": c.cmdShow, "read": c.cmdShow, "open": c.cmdShow, "list": c.cmdList, "ls": c.cmdList, "search": c.cmdSearch,
 		"reindex": cmdReindex, "backup": cmdBackup, "restore": cmdRestore, "update": cmdUpdate, "where": cmdWhere,
 		"sessions": c.cmdSessions, "stats": c.cmdStats, "insights": c.cmdInsights, "close": c.cmdClose, "reopen": c.cmdReopen, "link": c.cmdLink, "rm": c.cmdRm,
 		"doctor": cmdDoctor, "serve": cmdServe,
@@ -271,7 +275,7 @@ func (f *Filter) resolve(s *Store, me string, portfolio bool) error {
 	return nil
 }
 
-// noJournal: the project has no journal yet. Only jrnl add starts one;
+// noJournal: the project has no journal yet. Only writes start one;
 // a command that reads must not leave an empty journal behind.
 type noJournal struct{ project string }
 
@@ -286,7 +290,7 @@ func checkProject(p string) error {
 	return nil
 }
 
-// open opens the project's journal. create is for jrnl add alone.
+// open opens the project's journal. create is for writes.
 func open(project string, create bool) (*Store, gitInfo, error) {
 	g := detectGit()
 	if project == "" {

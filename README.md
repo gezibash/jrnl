@@ -263,6 +263,58 @@ and similar new spellings get a warning.
 - With the server running, an interactive decision write may suggest related
   decisions. It never links them automatically.
 
+## Import project memories
+
+Run these from the checkout whose memories you want. Preview lists the
+destination, source files, dates, titles and duplicate counts. Check the
+full text with `--json` for sensitive details before saving. Each run reads
+the files again.
+
+```bash
+jrnl import claude
+jrnl import codex --json
+jrnl import qwen
+jrnl import gemini
+jrnl import cline
+jrnl import claude --apply
+jrnl import codex --apply
+jrnl search --author codex --keyword "queue repair"
+```
+
+- Claude Code reads Markdown directly under
+  `~/.claude/projects/<encoded-checkout>/memory/`. Notes use file modification
+  times. The importer skips Markdown index links in `MEMORY.md` and keeps
+  standalone prose. Check the directory carefully since different paths
+  can share Claude's encoded name.
+- Codex reads `~/.codex/memories_v2/rollout_summaries/*.md`, falling back to
+  `memories/rollout_summaries` if the newer directory is absent. The header
+  must have an absolute `cwd` in this checkout, outside nested repositories.
+  Entries use `updated_at` or the file modification time if absent.
+  Thread IDs and Git branches become session and branch metadata.
+
+- Qwen Code reads `~/.qwen/projects/<encoded-checkout>/memory/*.md`
+  and its `pinned/*.md` notes. Check the encoded path as with Claude.
+  Global and team memory directories are excluded.
+- Gemini CLI reads `~/.gemini/tmp/<id>/memory/*.md` when
+  `~/.gemini/projects.json` and the project's `.project_root` marker agree
+  on the checkout. It skips skills and global instructions.
+- Cline reads `memory-bank/*.md` in the checkout if you use the optional
+  Memory Bank workflow.
+
+Qwen, Gemini and Cline use file modification times. As with Claude,
+`MEMORY.md` index links are skipped and standalone prose is retained.
+
+The importer respects `CLAUDE_CONFIG_DIR` and `CODEX_HOME`. Outside Git the
+current directory defines the scope. `--project` changes only the destination.
+Global summaries and chat transcripts are excluded. Work from another
+checkout or an unrelated agent working directory won't appear automatically.
+
+Each provider saves one atomic batch of notes with its name as author and
+tag and the source path in `files`. Long notes split into searchable passages
+within the 1,500-character limit. Repeating an import skips unchanged
+passages at the same path and position. Edits can add new entries and leave
+earlier versions in history. Keyword search works before vector indexing.
+
 ## Reliable writes from agents
 
 Use `jrnl add --key EVENT` with a stable key for an operation that may be retried.

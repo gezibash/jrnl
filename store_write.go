@@ -219,7 +219,7 @@ func (d *draft) resolveLinks(tx *sql.Tx, keys map[string]string) error {
 
 // The immediate transaction serializes tag validation, reference resolution,
 // retry checks and insertion. No successful IDs escape a failed batch.
-func (s *Store) addAll(drafts []draft, batch bool) ([]addResult, error) {
+func (s *Store) addAll(drafts []draft, batch, preview bool) ([]addResult, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
@@ -271,6 +271,9 @@ func (s *Store) addAll(drafts []draft, batch bool) ([]addResult, error) {
 			exact[tag], byStem[st] = len(existing), len(existing)
 			existing = append(existing, Count{Key: tag, N: 1})
 		}
+	}
+	if preview {
+		return results, tx.Rollback()
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
